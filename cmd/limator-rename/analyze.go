@@ -51,7 +51,7 @@ func scopeKey(fset *token.FileSet, sc *types.Scope, pkg *types.Package) string {
 }
 
 // analyze records candidates and occurrences of one checked package and the checks that keep a rename from changing meaning.
-func (s *renameState) analyze(fset *token.FileSet, cp *checkedPackage, guard map[string]bool, idx *buildIndex) {
+func (s *renameState) analyze(fset *token.FileSet, cp *checkedPackage, guard map[string]uint8, idx *buildIndex) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	info, pkg := cp.info, cp.pkg
@@ -89,8 +89,8 @@ func (s *renameState) analyze(fset *token.FileSet, cp *checkedPackage, guard map
 			}
 			return
 		}
-		if guard[o.Name()] && guarded(o) {
-			s.drop(key, "the name also appears as text (string literal or template)")
+		if why := s.textReason(o, guard[o.Name()]); why != "" {
+			s.drop(key, why)
 		}
 		s.target[key] = next
 	}
@@ -197,6 +197,49 @@ func (s *renameState) linkConversions(cp *checkedPackage, keyOfObj func(types.Ob
 			return true
 		})
 	}
+}
+
+// How a string literal mentions a name. Only a template action or a reflection lookup can reach a field or a method;
+// a literal that merely equals the name (a label, a log message) cannot.
+const (
+	mentionText uint8 = 1 << iota
+	mentionTemplate
+	mentionReflect
+)
+
+// textReason says why a mention as text keeps o, or "" when it does not. Fields and methods are kept only for a
+// template or reflection mention; a field called Name was kept before because some label said "Name", which kept
+// thousands of declarations in a real module. Types, functions and other exported names keep the old rule, since
+// tests and type-name comparisons list them by plain text. -guard all brings the old rule back for everything.
+func (s *renameState) textReason(o types.Object, kind uint8) string {
+	if kind == 0 {
+		return ""
+	}
+	if s.opts.GuardAll || !isMember(o) {
+		if guarded(o) {
+			return "the name also appears as text (string literal or template)"
+		}
+		return ""
+	}
+	switch {
+	case kind&mentionReflect != 0:
+		return "the name is looked up by reflection (FieldByName or MethodByName)"
+	case kind&mentionTemplate != 0:
+		return "the name is used as a field in a template"
+	}
+	return ""
+}
+
+// isMember says whether o is a struct field or a method.
+func isMember(o types.Object) bool {
+	switch x := o.(type) {
+	case *types.Var:
+		return x.IsField()
+	case *types.Func:
+		sig, ok := x.Type().(*types.Signature)
+		return ok && sig.Recv() != nil
+	}
+	return false
 }
 
 // guarded says whether a name could be looked up as text: exported names through reflection or templates, and functions and types that tests list by name.

@@ -16,10 +16,14 @@ import (
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   limator-rename <dir> -words words.tsv [-known words.txt] [-skip names.txt] [-exclude dir;dir]
-                 [-builds goos[:tag+tag];...] [-n yes] [-o plan.tsv]
+                 [-builds goos[:tag+tag];...] [-guard all] [-wiretag yes] [-n yes] [-o plan.tsv]
 
 words.tsv holds "word<TAB>translation" per line; a key may be two or three words, and "=name" replaces a whole identifier.
 -known lists words that must be translated: a name with such a word and no translation keeps its name.
+-guard all keeps every exported name that appears as text anywhere; by default a field or method is kept only
+when a template action or FieldByName/MethodByName names it.
+-wiretag yes renames an exported field without a json name too, and writes json:"OldName" on it when its struct
+reaches encoding/json, so the encoded form stays the same.
 Changed files can be taken back with: limator undo <dir>`)
 	os.Exit(2)
 }

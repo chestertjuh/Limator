@@ -119,6 +119,16 @@ func (s *renameState) edits(final map[string]string) (map[string][]renameEdit, e
 			}
 			perFile[o.file][o.offset] = e
 		}
+		if t, ok := s.tags[k]; ok {
+			if perFile[t.file] == nil {
+				perFile[t.file] = map[int]renameEdit{}
+			}
+			e := renameEdit{t.offset, t.old, t.next}
+			if prev, ok := perFile[t.file][t.offset]; ok && prev != e {
+				return nil, fmt.Errorf("%s:%d: a json tag and a rename at one position (%s and %s)", t.file, t.offset, prev.next, t.next)
+			}
+			perFile[t.file][t.offset] = e
+		}
 	}
 	out := map[string][]renameEdit{}
 	for f, m := range perFile {
@@ -142,9 +152,10 @@ func applyEdits(src []byte, list []renameEdit) ([]byte, error) {
 	return format.Source(out)
 }
 
-// textGuard lists names that occur as a whole string literal in Go code or as a field in a template; reflection or a test may look them up by name.
-func textGuard(root string, exclude []string) (map[string]bool, error) {
-	guard := map[string]bool{}
+// textGuard lists names that occur as text, with how they occur: a whole string literal in Go code, a field in a
+// template action (a template file or a Go literal with {{ }}), or a literal handed to FieldByName or MethodByName.
+func textGuard(root string, exclude []string) (map[string]uint8, error) {
+	guard := map[string]uint8{}
 	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -171,8 +182,8 @@ func textGuard(root string, exclude []string) (map[string]bool, error) {
 			return err
 		}
 		if ext != ".go" {
-			for _, m := range templateField.FindAllSubmatch(data, -1) {
-				guard[string(m[1])] = true
+			for _, name := range templateNames(string(data)) {
+				guard[name] |= mentionTemplate
 			}
 			return nil
 		}
@@ -189,10 +200,27 @@ func textGuard(root string, exclude []string) (map[string]bool, error) {
 				}
 			case *ast.ImportSpec:
 				skip[x.Path] = true
+			case *ast.CallExpr:
+				if sel, ok := x.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "FieldByName" || sel.Sel.Name == "MethodByName") {
+					for _, a := range x.Args {
+						if lit, ok := ast.Unparen(a).(*ast.BasicLit); ok && lit.Kind == token.STRING {
+							if v, err := strconv.Unquote(lit.Value); err == nil && identLike.MatchString(v) {
+								guard[v] |= mentionReflect
+							}
+						}
+					}
+				}
 			case *ast.BasicLit:
 				if x.Kind == token.STRING && !skip[x] {
-					if v, err := strconv.Unquote(x.Value); err == nil && identLike.MatchString(v) {
-						guard[v] = true
+					v, err := strconv.Unquote(x.Value)
+					if err != nil {
+						break
+					}
+					if identLike.MatchString(v) {
+						guard[v] |= mentionText
+					}
+					for _, name := range templateNames(v) {
+						guard[name] |= mentionTemplate
 					}
 				}
 			}
@@ -201,6 +229,28 @@ func textGuard(root string, exclude []string) (map[string]bool, error) {
 		return nil
 	})
 	return guard, err
+}
+
+// templateNames returns the exported names reached with a dot inside template actions: .Name, $.Name, .X.Name.
+// Text outside {{ }} is not looked at, so "e.g. Name" in the page itself keeps nothing.
+func templateNames(text string) []string {
+	var out []string
+	for {
+		i := strings.Index(text, "{{")
+		if i < 0 {
+			return out
+		}
+		text = text[i+2:]
+		action := text
+		if j := strings.Index(text, "}}"); j >= 0 {
+			action, text = text[:j], text[j+2:]
+		} else {
+			text = ""
+		}
+		for _, m := range templateField.FindAllStringSubmatch(action, -1) {
+			out = append(out, m[1])
+		}
+	}
 }
 
 func parseBuilds(spec string) []renameBuild {
@@ -219,7 +269,7 @@ func parseBuilds(spec string) []renameBuild {
 	return out
 }
 
-func (s *renameState) runBuild(b renameBuild, guard map[string]bool) error {
+func (s *renameState) runBuild(b renameBuild, guard map[string]uint8) error {
 	pkgs, err := listPackages(s.opts.ListDir, s.opts.Patterns, b)
 	if err != nil {
 		return err
@@ -278,6 +328,7 @@ func (s *renameState) runBuild(b renameBuild, guard map[string]bool) error {
 	for _, cp := range all {
 		s.analyze(c.fset, cp, guard, idx)
 	}
+	s.findWire(c.fset, all)
 	for _, cp := range all {
 		s.checkMeaning(c.fset, cp, idx)
 	}
@@ -305,6 +356,20 @@ func renameCommand(root string, opt map[string]string) error {
 		if rel, err := filepath.Rel(opts.Root, abs); err != nil || strings.HasPrefix(rel, "..") {
 			return errors.New("-scope must contain the module folder")
 		}
+	}
+	switch opt["-guard"] {
+	case "", "precise":
+	case "all":
+		opts.GuardAll = true
+	default:
+		return errors.New("-guard takes all or precise")
+	}
+	switch opt["-wiretag"] {
+	case "", "no":
+	case "yes":
+		opts.WireTag = true
+	default:
+		return errors.New("-wiretag takes yes or no")
 	}
 	opts.Patterns = strings.Fields(strings.ReplaceAll(opt["-patterns"], ";", " "))
 	if len(opts.Patterns) == 0 {
@@ -368,8 +433,14 @@ func renameCommand(root string, opt map[string]string) error {
 	for _, l := range edits {
 		positions += len(l)
 	}
-	fmt.Printf("rename: %d declarations renamed, %d kept with a reason, %d positions in %d files\n",
-		len(final), len(s.conflict), positions, len(edits))
+	tagged := 0
+	for k := range final {
+		if _, ok := s.tags[k]; ok {
+			tagged++
+		}
+	}
+	fmt.Printf("rename: %d declarations renamed (%d with a json tag added), %d kept with a reason, %d positions in %d files\n",
+		len(final), tagged, len(s.conflict), positions, len(edits))
 	if len(s.warnings) > 0 {
 		fmt.Printf("rename: %d test packages had type errors; their uses are counted, check with go vet\n", len(s.warnings))
 	}
@@ -410,6 +481,9 @@ func (s *renameState) writePlan(final map[string]string) error {
 	for _, k := range keys {
 		next, kept := final[k], ""
 		state := "renamed"
+		if _, tagged := s.tags[k]; tagged && next != "" {
+			state = "renamed+tag"
+		}
 		if next == "" {
 			next = s.target[k]
 			state, kept = "kept", s.conflict[k]

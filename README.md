@@ -172,6 +172,8 @@ limator-rename ./module -words words.tsv -known source-words.txt -builds "linux;
 
 `words.tsv` holds `word<TAB>translation` per line. A key may be two or three words (`wait for<TAB>...`), and `=name<TAB>...` replaces a whole identifier. A name that contains a word from `-known` without a translation keeps its name rather than ending up half translated. `-scope` sets the folder whose packages may change when a module uses another module next to it through a `replace`. `limator-rename` is the only program besides the updater that starts another program (`go list`); the scanner itself never does.
 
+A field or method is kept for a text mention only when text can reach it: a template action (`{{.Name}}`, `{{$.X.Name}}`) or a literal handed to `FieldByName`/`MethodByName`; a label that happens to say "Name" no longer keeps a field. Types and functions named in a literal stay kept, and `-guard all` restores the old rule for everything. With `-wiretag yes` an exported field without a json name is renamed too: when its struct reaches `encoding/json` (passed to `Marshal`, `Unmarshal`, an `Encoder` or `Decoder`, directly, inside another struct or through one helper with an `any` parameter) or a sibling field has a json tag, it gets `json:"OldName"` (and `json:",omitempty"` becomes `json:"OldName,omitempty"`), so the encoded form stays the same; the plan marks it `renamed+tag`. A struct that reaches `encoding/gob`, `encoding/xml` or yaml keeps its exported field names.
+
 **Texts.** `limator text` lists every string literal written in the source language, once, with how often and where it occurs, and applies a translation table to every literal whose whole value is in it:
 
 ```

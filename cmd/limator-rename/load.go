@@ -198,6 +198,8 @@ func (c *buildChecker) checkFiles(path, name, dir string, names []string, remap 
 		Implicits:  map[ast.Node]types.Object{},
 		Scopes:     map[ast.Node]*types.Scope{},
 		Selections: map[*ast.SelectorExpr]*types.Selection{},
+		// Types gives the type of any argument handed to an encoder (&T{}, a call, a conversion), not only of a name.
+		Types: map[ast.Expr]types.TypeAndValue{},
 	}
 	var errs []string
 	conf := types.Config{

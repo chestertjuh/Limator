@@ -31,6 +31,8 @@ type renameOptions struct {
 	Builds   []renameBuild
 	DryRun   bool
 	PlanFile string
+	GuardAll bool
+	WireTag  bool
 }
 
 type listedPackage struct {
@@ -70,6 +72,8 @@ type renameState struct {
 	occ      map[string]map[occurrence]bool
 	methods  map[string]map[string]bool
 	embedded map[string]string
+	wire     map[string]uint8
+	tags     map[string]tagEdit
 	warnings []string
 }
 
@@ -85,6 +89,8 @@ func newRenameState(opts *renameOptions) *renameState {
 		occ:      map[string]map[occurrence]bool{},
 		methods:  map[string]map[string]bool{},
 		embedded: map[string]string{},
+		wire:     map[string]uint8{},
+		tags:     map[string]tagEdit{},
 	}
 }
 

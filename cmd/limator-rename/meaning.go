@@ -8,6 +8,8 @@ import (
 	"go/token"
 	"go/types"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -42,8 +44,32 @@ func (b *buildIndex) add(fset *token.FileSet, pkg *types.Package, o types.Object
 	b.scopeNew[sk][next] = append(b.scopeNew[sk][next], indexed{key, o})
 }
 
-func hasJSONTag(tag string) bool {
-	return strings.Contains(tag, `json:"`)
+// jsonName returns the name a raw struct tag gives the field in encoding/json, "" when it gives none. A tag of
+// only options (json:",omitempty") gives none: the field is encoded under its Go name, so a rename changes the wire.
+func jsonName(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	v, err := strconv.Unquote(raw)
+	if err != nil {
+		if strings.Contains(raw, `json:"`) {
+			return "?"
+		}
+		return ""
+	}
+	val, _ := reflect.StructTag(v).Lookup("json")
+	name, _, _ := strings.Cut(val, ",")
+	return name
+}
+
+// hasJSONKey says whether a raw struct tag has a json key at all, also one with only options.
+func hasJSONKey(raw string) bool {
+	v, err := strconv.Unquote(raw)
+	if err != nil {
+		return strings.Contains(raw, `json:"`)
+	}
+	_, ok := reflect.StructTag(v).Lookup("json")
+	return ok
 }
 
 // checkMeaning drops candidates whose new name would collide with, shadow or capture another name in this build.
@@ -102,6 +128,19 @@ func (s *renameState) checkMeaning(fset *token.FileSet, cp *checkedPackage, idx 
 				}
 			}
 			sp := fset.Position(st.Pos())
+			var sid string
+			if tv, ok := info.Types[st]; ok {
+				if stT, ok := tv.Type.(*types.Struct); ok {
+					sid, _ = s.structID(fset, stT)
+				}
+			}
+			wire := s.wire[sid]
+			mixed := false
+			for _, fl := range st.Fields.List {
+				if fl.Tag != nil && jsonName(fl.Tag.Value) != "" {
+					mixed = true
+				}
+			}
 			for _, fl := range st.Fields.List {
 				tag := ""
 				if fl.Tag != nil {
@@ -117,9 +156,25 @@ func (s *renameState) checkMeaning(fset *token.FileSet, cp *checkedPackage, idx 
 					if !ok {
 						continue
 					}
-					if id.IsExported() && !hasJSONTag(tag) {
-						s.drop(key, "exported field without a json tag; its name may be part of a wire format")
+					if id.IsExported() && wire&^wireJSON != 0 {
+						s.drop(key, "the struct reaches "+wireFormatName(wire&^wireJSON)+", where the field name is the wire format")
 						continue
+					}
+					if id.IsExported() && jsonName(tag) == "" {
+						switch {
+						case !s.opts.WireTag:
+							s.drop(key, "exported field without a json tag; its name may be part of a wire format")
+							continue
+						case wire&wireJSON == 0 && !mixed && !hasJSONKey(tag):
+							// No path to encoding/json was found, no sibling has a json name and the field itself
+							// carries no json options: an internal struct.
+						case len(fl.Names) > 1:
+							s.drop(key, "the field shares its line with another name, so one json tag cannot keep both names")
+							continue
+						case !s.planTag(fset, fl, key, o.Name()):
+							s.drop(key, "the struct tag of the field cannot be read, so no json tag can be added")
+							continue
+						}
 					}
 					if other, clash := names[next]; clash && other != o {
 						blockedBy(key, other, "another field of the struct is called "+next)
