@@ -515,14 +515,18 @@ export function retryBusy(act, pauses = [50, 100, 200, 400, 800, 1600, 3200, 320
   }
 }
 
-function writeAtomic(file, data) {
+// A program that keeps the file open without delete sharing (an editor or a file preview) makes every rename onto it
+// fail, however long one waits, while writing into the open file is still allowed. So when the rename keeps failing
+// and the file exists, the data is written in place: not atomic, but the caller keeps the original and restores it.
+export function writeAtomic(file, data, io = fs, pauses) {
   const tmp = file + '.limator-tmp';
-  retryBusy(() => fs.writeFileSync(tmp, data));
+  retryBusy(() => io.writeFileSync(tmp, data), pauses);
   try {
-    retryBusy(() => fs.renameSync(tmp, file));
+    retryBusy(() => io.renameSync(tmp, file), pauses);
   } catch (e) {
-    try { fs.unlinkSync(tmp); } catch { /* the temporary file may already be gone */ }
-    throw e;
+    try { io.unlinkSync(tmp); } catch { /* the temporary file may already be gone */ }
+    if (!BUSY.has(e.code) || !io.existsSync(file)) throw e;
+    retryBusy(() => io.writeFileSync(file, data), pauses);
   }
 }
 
