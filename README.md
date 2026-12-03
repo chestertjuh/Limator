@@ -158,6 +158,39 @@ A rule pack is a JSON file with `rules` and `comment_patterns`, shared between p
 
 A plug-in is any program that writes its results to a file. Limator reads that file through `imports`: plain `file:line: message` lines, or a SARIF document when the file name ends in `.sarif`. Limator never starts the program itself.
 
+## Translating names and texts
+
+Code written in one language can be moved to another in two steps, both offline.
+
+**Names.** `limator-rename` renames Go identifiers from a word list, using the Go type checker so every use follows its declaration. It loads each build you list (operating system and build tags) and only renames when nothing can change meaning: a name that would collide with, shadow or capture another name keeps its name, and so does an exported field without a `json` tag, a name that occurs as text (reflection, templates, tests that list names) and a method whose interface partners cannot all follow. Every kept name is in the plan with its reason.
+
+```
+go build -o limator-rename ./cmd/limator-rename
+limator-rename ./module -words words.tsv -known source-words.txt -builds "linux;linux:tagA;windows" -n yes -o plan.tsv
+limator-rename ./module -words words.tsv -known source-words.txt -builds "linux;linux:tagA;windows" -o plan.tsv
+```
+
+`words.tsv` holds `word<TAB>translation` per line. A key may be two or three words (`wait for<TAB>...`), and `=name<TAB>...` replaces a whole identifier. A name that contains a word from `-known` without a translation keeps its name rather than ending up half translated. `-scope` sets the folder whose packages may change when a module uses another module next to it through a `replace`. `limator-rename` is the only program besides the updater that starts another program (`go list`); the scanner itself never does.
+
+**Texts.** `limator text` lists every string literal written in the source language, once, with how often and where it occurs, and applies a translation table to every literal whose whole value is in it:
+
+```
+limator text ./module -words source-words.txt -o texts.json
+limator text ./module -apply table.json -n yes
+limator text ./module -apply table.json
+```
+
+`table.json` is an object from source text to translation. A literal that is compared with something (`==`, a `case`, a map key, `strings.HasPrefix`, a regular expression and the like) may have to match input from outside, such as a message from a Windows in another language, so it keeps its text unless you add `-all yes`. With `-all produced` such a literal follows the translation only when the code itself makes that text elsewhere, so a comparison with your own message moves along while a comparison with outside input stays. Struct tags and import paths are never touched, a file that would not parse afterwards stops the whole run, and both programs keep copies so `limator undo` restores the change.
+
+**Database names.** `limator sql` renames tables and columns inside the SQL of a Go program, from a map of old and new names (`old<TAB>new` per line):
+
+```
+limator sql ./module -map names.tsv -tables tables.txt -schema columns.tsv -review review.tsv -n yes
+limator sql ./module -map names.tsv -tables tables.txt -schema columns.tsv -review review.tsv
+```
+
+It reads a literal as SQL when it has a clause with its object (`UPDATE t SET`, `FROM t`, `JOIN t ON`), a placeholder, or an expression such as `COALESCE(`, `OLD.x` or `x LIKE '...'`, and not when it reads as a sentence, looks like a script or a template, or is a pipeline stage of a query language (`| stats ...`). A placeholder counts in its narrow forms too: `x = ?`, `t.x = $%d` and a literal that ends on `= $` before a number is appended. Pieces glued together with `+` are read as one query, so a piece that starts inside a quoted value stays a value. Quoted values stay as they are, except where they name a column or table (`column_name = 'x'`, `to_regclass('x')`). A name followed directly by `(` is a function, unless it is a table. A literal that is only a name list or a qualified name is changed; a single word may as well be a JSON key or a stored value, so it is listed in `-review`, unless it is a table from `-tables`, or it stands in a call or a struct literal (only in fields named like `Table`, `Column` or `Col`) that also names a table and `-schema` (`table<TAB>column` per line) lists it as a column of that table. A qualified name `t.x` is only changed when `t` is itself a table, so file names (`licence.go`) and domains stay as they are. Run the program's own database tests afterwards: a pattern finds most places, the database finds the rest.
+
 ## Updates
 
 `limator-update` is a separate program and the only part that uses the network. The scanner never calls it; you run it yourself or from your own scheduler.

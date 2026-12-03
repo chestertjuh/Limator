@@ -1,0 +1,426 @@
+// apply.go settles the final renames, writes the plan and changes the files.
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// resolve settles the final set: a rename stays only if nothing it depends on or shares a slot with was dropped.
+func (s *renameState) resolve() map[string]string {
+	byPos := map[occurrence][]string{}
+	for k, occs := range s.occ {
+		if _, has := s.old[k]; !has {
+			continue
+		}
+		for o := range occs {
+			byPos[o] = append(byPos[o], k)
+		}
+	}
+	for _, keys := range byPos {
+		for _, a := range keys[1:] {
+			addTo(s.links, keys[0], a)
+			addTo(s.links, a, keys[0])
+		}
+	}
+	for ek, tk := range s.embedded {
+		if next, ok := s.target[tk]; ok {
+			s.target[ek] = next
+		} else {
+			s.drop(ek, "embedded type keeps its name")
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		dropAll := func(keys map[string]bool, why string) {
+			for k := range keys {
+				if _, gone := s.conflict[k]; !gone {
+					if _, has := s.target[k]; has {
+						s.conflict[k] = why
+						changed = true
+					}
+				}
+			}
+		}
+		for k, others := range s.links {
+			if _, gone := s.conflict[k]; gone || s.target[k] == "" {
+				dropAll(others, "linked declaration keeps its name")
+			}
+		}
+		for name, keys := range s.methods {
+			for k := range keys {
+				if _, gone := s.conflict[k]; gone {
+					dropAll(keys, "another method called "+name+" keeps its name")
+					break
+				}
+			}
+		}
+		for slot, keys := range s.slots {
+			liveKeys := map[string]bool{}
+			for k := range keys {
+				if _, gone := s.conflict[k]; !gone {
+					liveKeys[k] = true
+				}
+			}
+			if len(liveKeys) > 1 {
+				dropAll(liveKeys, "two declarations would get the same name ("+slot[strings.LastIndex(slot, "|")+1:]+")")
+			}
+		}
+		for k, needs := range s.needs {
+			if _, gone := s.conflict[k]; gone {
+				continue
+			}
+			for n := range needs {
+				if _, gone := s.conflict[n]; gone {
+					dropAll(map[string]bool{k: true}, "it needs "+s.old[n]+" to be renamed, which is not possible")
+					break
+				}
+			}
+		}
+	}
+	final := map[string]string{}
+	for k, next := range s.target {
+		if _, gone := s.conflict[k]; !gone {
+			final[k] = next
+		}
+	}
+	return final
+}
+
+type renameEdit struct {
+	offset int
+	old    string
+	next   string
+}
+
+func (s *renameState) edits(final map[string]string) (map[string][]renameEdit, error) {
+	perFile := map[string]map[int]renameEdit{}
+	for k, next := range final {
+		for o := range s.occ[k] {
+			if perFile[o.file] == nil {
+				perFile[o.file] = map[int]renameEdit{}
+			}
+			e := renameEdit{o.offset, o.old, next}
+			if prev, ok := perFile[o.file][o.offset]; ok && prev != e {
+				return nil, fmt.Errorf("%s:%d: two renames for one position (%s and %s)", o.file, o.offset, prev.next, next)
+			}
+			perFile[o.file][o.offset] = e
+		}
+	}
+	out := map[string][]renameEdit{}
+	for f, m := range perFile {
+		for _, e := range m {
+			out[f] = append(out[f], e)
+		}
+		sort.Slice(out[f], func(i, j int) bool { return out[f][i].offset > out[f][j].offset })
+	}
+	return out, nil
+}
+
+func applyEdits(src []byte, list []renameEdit) ([]byte, error) {
+	out := append([]byte{}, src...)
+	for _, e := range list {
+		end := e.offset + len(e.old)
+		if end > len(out) || string(out[e.offset:end]) != e.old {
+			return nil, fmt.Errorf("offset %d does not hold %s", e.offset, e.old)
+		}
+		out = append(out[:e.offset], append([]byte(e.next), out[end:]...)...)
+	}
+	return format.Source(out)
+}
+
+// textGuard lists names that occur as a whole string literal in Go code or as a field in a template; reflection or a test may look them up by name.
+func textGuard(root string, exclude []string) (map[string]bool, error) {
+	guard := map[string]bool{}
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		for _, ex := range exclude {
+			if rel == ex || strings.HasPrefix(rel, ex+"/") {
+				return nil
+			}
+		}
+		ext := filepath.Ext(p)
+		if ext != ".go" && ext != ".tmpl" && ext != ".gohtml" {
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if ext != ".go" {
+			for _, m := range templateField.FindAllSubmatch(data, -1) {
+				guard[string(m[1])] = true
+			}
+			return nil
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), p, data, parser.SkipObjectResolution)
+		if err != nil {
+			return nil
+		}
+		skip := map[*ast.BasicLit]bool{}
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.Field:
+				if x.Tag != nil {
+					skip[x.Tag] = true
+				}
+			case *ast.ImportSpec:
+				skip[x.Path] = true
+			case *ast.BasicLit:
+				if x.Kind == token.STRING && !skip[x] {
+					if v, err := strconv.Unquote(x.Value); err == nil && identLike.MatchString(v) {
+						guard[v] = true
+					}
+				}
+			}
+			return true
+		})
+		return nil
+	})
+	return guard, err
+}
+
+func parseBuilds(spec string) []renameBuild {
+	if strings.TrimSpace(spec) == "" {
+		return []renameBuild{{GOOS: runtime.GOOS}}
+	}
+	var out []renameBuild
+	for _, part := range strings.Split(spec, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		goos, tags, _ := strings.Cut(part, ":")
+		out = append(out, renameBuild{GOOS: goos, Tags: strings.ReplaceAll(tags, "+", ",")})
+	}
+	return out
+}
+
+func (s *renameState) runBuild(b renameBuild, guard map[string]bool) error {
+	pkgs, err := listPackages(s.opts.ListDir, s.opts.Patterns, b)
+	if err != nil {
+		return err
+	}
+	c := newBuildChecker(pkgs, b, s.opts.Root)
+	var mains []string
+	for path := range c.listed {
+		if c.isMain(path) && !c.listed[path].DepOnly {
+			if p := c.listed[path]; p.Error != nil && len(p.GoFiles) == 0 && len(p.TestGoFiles) == 0 {
+				continue
+			}
+			mains = append(mains, path)
+		}
+	}
+	sort.Strings(mains)
+	var mu sync.Mutex
+	var all []*checkedPackage
+	var hard []string
+	var wg sync.WaitGroup
+	for _, path := range mains {
+		wg.Add(1)
+		go func(path string) {
+			defer wg.Done()
+			var got []*checkedPackage
+			if len(c.listed[path].GoFiles) > 0 {
+				cp := c.check(path)
+				if cp.err != nil {
+					mu.Lock()
+					hard = append(hard, cp.err.Error())
+					mu.Unlock()
+					return
+				}
+				got = append(got, cp)
+			}
+			for _, tp := range c.checkTests(path) {
+				if tp.err != nil {
+					mu.Lock()
+					s.warnings = append(s.warnings, tp.err.Error())
+					mu.Unlock()
+				}
+				if tp.pkg != nil {
+					got = append(got, tp)
+				}
+			}
+			mu.Lock()
+			all = append(all, got...)
+			mu.Unlock()
+		}(path)
+	}
+	wg.Wait()
+	if len(hard) > 0 {
+		sort.Strings(hard)
+		return fmt.Errorf("build %s %s does not type-check; leave it out or fix it first:\n  %s", b.GOOS, b.Tags, strings.Join(hard, "\n  "))
+	}
+	idx := newBuildIndex()
+	for _, cp := range all {
+		s.analyze(c.fset, cp, guard, idx)
+	}
+	for _, cp := range all {
+		s.checkMeaning(c.fset, cp, idx)
+	}
+	return nil
+}
+
+var (
+	identLike     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	templateField = regexp.MustCompile(`\.([A-Z][A-Za-z0-9_]*)`)
+)
+
+func renameCommand(root string, opt map[string]string) error {
+	if opt["-words"] == "" {
+		return errors.New("rename needs -words file (word<TAB>translation per line)")
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	opts := &renameOptions{Root: abs, ListDir: abs, Builds: parseBuilds(opt["-builds"]), DryRun: opt["-n"] != "", PlanFile: opt["-o"]}
+	if opt["-scope"] != "" {
+		if opts.Root, err = filepath.Abs(opt["-scope"]); err != nil {
+			return err
+		}
+		if rel, err := filepath.Rel(opts.Root, abs); err != nil || strings.HasPrefix(rel, "..") {
+			return errors.New("-scope must contain the module folder")
+		}
+	}
+	opts.Patterns = strings.Fields(strings.ReplaceAll(opt["-patterns"], ";", " "))
+	if len(opts.Patterns) == 0 {
+		opts.Patterns = []string{"./..."}
+	}
+	if opts.Words, err = readWordFile(opt["-words"]); err != nil {
+		return err
+	}
+	if opts.Known, err = readNameSet(opt["-known"]); err != nil {
+		return err
+	}
+	if opt["-only"] != "" {
+		if opts.Only, err = readOnlyList(opt["-only"]); err != nil {
+			return err
+		}
+	}
+	if opts.Skip, err = readNameSet(opt["-skip"]); err != nil {
+		return err
+	}
+	for _, ex := range strings.Split(opt["-exclude"], ";") {
+		if ex = strings.Trim(filepath.ToSlash(strings.TrimSpace(ex)), "/"); ex != "" {
+			opts.Exclude = append(opts.Exclude, ex)
+		}
+	}
+	guard, err := textGuard(opts.Root, opts.Exclude)
+	if err != nil {
+		return err
+	}
+	s := newRenameState(opts)
+	for _, b := range opts.Builds {
+		if err := s.runBuild(b, guard); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "build %s %s: %d candidates so far\n", b.GOOS, b.Tags, len(s.target))
+	}
+	final := s.resolve()
+	if err := s.writePlan(final); err != nil {
+		return err
+	}
+	edits, err := s.edits(final)
+	if err != nil {
+		return err
+	}
+	results := map[string][]byte{}
+	originals := map[string][]byte{}
+	var bad []string
+	for rel, list := range edits {
+		src, err := os.ReadFile(filepath.Join(opts.Root, filepath.FromSlash(rel)))
+		if err != nil {
+			return err
+		}
+		next, err := applyEdits(src, list)
+		if err != nil {
+			bad = append(bad, rel+": "+err.Error())
+			continue
+		}
+		originals[rel], results[rel] = src, next
+	}
+	sort.Strings(bad)
+	positions := 0
+	for _, l := range edits {
+		positions += len(l)
+	}
+	fmt.Printf("rename: %d declarations renamed, %d kept with a reason, %d positions in %d files\n",
+		len(final), len(s.conflict), positions, len(edits))
+	if len(s.warnings) > 0 {
+		fmt.Printf("rename: %d test packages had type errors; their uses are counted, check with go vet\n", len(s.warnings))
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("nothing written, %d files would not stay valid:\n  %s", len(bad), strings.Join(bad, "\n  "))
+	}
+	if opts.DryRun {
+		return nil
+	}
+	u, err := newUndo(opts.Root)
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(results))
+	for rel := range results {
+		names = append(names, rel)
+	}
+	sort.Strings(names)
+	for _, rel := range names {
+		if err := u.replace(rel, filepath.Join(opts.Root, filepath.FromSlash(rel)), originals[rel], results[rel]); err != nil {
+			return err
+		}
+	}
+	return u.save()
+}
+
+func (s *renameState) writePlan(final map[string]string) error {
+	if s.opts.PlanFile == "" {
+		return nil
+	}
+	keys := make([]string, 0, len(s.old))
+	for k := range s.old {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString("position\told\tnew\tstate\treason\n")
+	for _, k := range keys {
+		next, kept := final[k], ""
+		state := "renamed"
+		if next == "" {
+			next = s.target[k]
+			state, kept = "kept", s.conflict[k]
+			if kept == "" {
+				continue
+			}
+		}
+		fmt.Fprintf(&b, "%s\t%s\t%s\t%s\t%s\n", k, s.old[k], next, state, kept)
+	}
+	for _, w := range s.warnings {
+		fmt.Fprintf(&b, "#warning\t%s\n", strings.ReplaceAll(w, "\n", " "))
+	}
+	return os.WriteFile(s.opts.PlanFile, []byte(b.String()), 0o644)
+}

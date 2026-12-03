@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-const version = "0.15.0"
+const version = "0.16.0"
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "limator "+version+`
@@ -32,7 +32,10 @@ usage:
   limator read   <dir> [-c config.json] -who name -f file [-fn function]
   limator coverage <dir> [-c config.json]
   limator origin <dir> [-c config.json] -kind ai|human|mixed (-f file [-fn function] | -all yes)
-  limator caps   <dir> [-c config.json] [-o caps.json]`)
+  limator caps   <dir> [-c config.json] [-o caps.json]
+  limator text   <dir> [-c config.json] -words words.txt -o texts.json
+  limator text   <dir> [-c config.json] -apply table.json [-n yes] [-all yes|produced]
+  limator sql    <dir> [-c config.json] -map names.tsv [-review review.tsv] [-prefix app_] [-tables tables.txt] [-names yes] [-n yes]`)
 	os.Exit(2)
 }
 
@@ -52,7 +55,8 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) < 3 || !strings.Contains(" scan report gate fix undo hook headers header inventory audit readlist read coverage origin caps ", " "+cmd+" ") {
+	const commands = " scan report gate fix undo hook headers header inventory audit readlist read coverage origin caps text sql "
+	if len(os.Args) < 3 || !strings.Contains(commands, " "+cmd+" ") {
 		usage()
 	}
 	root := os.Args[2]
@@ -71,6 +75,18 @@ func main() {
 	cfg, err := loadConfig(cfgPath, opt["-c"] != "")
 	if err != nil {
 		fail(err)
+	}
+	if cmd == "sql" {
+		if err := sqlCommand(root, cfg, opt); err != nil {
+			fail(err)
+		}
+		return
+	}
+	if cmd == "text" {
+		if err := textCommand(root, cfg, opt); err != nil {
+			fail(err)
+		}
+		return
 	}
 	if cmd == "caps" {
 		if err := writeCaps(root, cfg, opt["-o"]); err != nil {
