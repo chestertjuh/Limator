@@ -499,10 +499,31 @@ function stamp() {
     `${p(d.getUTCSeconds())}.${p(d.getUTCMilliseconds(), 3)}`;
 }
 
+// On Windows a virus scanner or indexer briefly holds a file that was just written, and the rename then fails with
+// EPERM, EBUSY or EACCES although nothing is wrong. Retrying with a growing pause is what graceful-fs does; after
+// about ten seconds the error is real and is thrown.
+const BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+export function retryBusy(act, pauses = [50, 100, 200, 400, 800, 1600, 3200, 3200]) {
+  for (let i = 0; ; i++) {
+    try {
+      return act();
+    } catch (e) {
+      if (!BUSY.has(e.code) || i >= pauses.length) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pauses[i]);
+    }
+  }
+}
+
 function writeAtomic(file, data) {
   const tmp = file + '.limator-tmp';
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, file);
+  retryBusy(() => fs.writeFileSync(tmp, data));
+  try {
+    retryBusy(() => fs.renameSync(tmp, file));
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* the temporary file may already be gone */ }
+    throw e;
+  }
 }
 
 // applyAndCheck writes the changed files (rel -> {before, after}), keeps the originals as an undo record, type checks
@@ -513,13 +534,27 @@ export function applyAndCheck(ts, project, root, changes, before, log = console.
   fs.mkdirSync(dir, { recursive: true });
   const record = { root: abs, files: [] };
   const rels = [...changes.keys()].sort();
-  for (const rel of rels) {
-    const { before: old, after } = changes.get(rel);
-    const keep = path.join(dir, 'files', ...rel.split('/'));
-    fs.mkdirSync(path.dirname(keep), { recursive: true });
-    fs.writeFileSync(keep, old);
-    writeAtomic(path.join(abs, ...rel.split('/')), after);
-    record.files.push({ rel, after: sumOf(after) });
+  // A write that still fails after the retries would leave the tree half renamed, and a half renamed tree does not
+  // build. So every file written so far goes back to its original before the error is passed on.
+  const written = [];
+  try {
+    for (const rel of rels) {
+      const { before: old, after } = changes.get(rel);
+      const keep = path.join(dir, 'files', ...rel.split('/'));
+      fs.mkdirSync(path.dirname(keep), { recursive: true });
+      fs.writeFileSync(keep, old);
+      writeAtomic(path.join(abs, ...rel.split('/')), after);
+      written.push(rel);
+      record.files.push({ rel, after: sumOf(after) });
+    }
+  } catch (e) {
+    const failed = [];
+    for (const rel of written) {
+      try { writeAtomic(path.join(abs, ...rel.split('/')), changes.get(rel).before); } catch { failed.push(rel); }
+    }
+    log(`rename: writing failed (${e.message}); ${written.length - failed.length} of ${written.length} written files restored`);
+    if (failed.length) log(`rename: not restored, originals are in ${dir}: ${failed.join(', ')}`);
+    throw e;
   }
   fs.writeFileSync(path.join(dir, 'undo.json'), JSON.stringify(record, null, 2));
   const found = diagnostics(ts, project);
