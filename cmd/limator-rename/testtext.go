@@ -43,10 +43,12 @@ func isIdentByte(c byte) bool {
 // person ("Probeer: opnieuw"); it is marked so, and such a mention is never rewritten.
 func codeMentions(v string) []codeMention {
 	if identLike.MatchString(v) {
-		// A literal that is exactly a name is as often data (a map key, a value compared with input) as a
-		// reference to code; rewriting it produced duplicate map keys and switch cases in a real module.
-		// It keeps the declaration instead.
-		return []codeMention{{v, 0, true}}
+		// A literal that is exactly a capitalized name is as often data (a map key, a field name compared
+		// with input) as a reference to code; rewriting those produced duplicate map keys and switch cases in
+		// a real module, so it keeps the declaration. A lower-case name in a test literal is almost always a
+		// function that a source-reading test lists ("requireScope"); that one is rewritten.
+		first := v[0]
+		return []codeMention{{v, 0, first >= 'A' && first <= 'Z'}}
 	}
 	prose := !strings.ContainsAny(v, "{(.") && !strings.Contains(v, "\n\t") && !strings.Contains(v, "\n ")
 	var out []codeMention
