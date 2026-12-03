@@ -33,6 +33,7 @@ type renameOptions struct {
 	PlanFile string
 	GuardAll bool
 	WireTag  bool
+	WireAnon bool
 }
 
 type listedPackage struct {
@@ -75,6 +76,7 @@ type renameState struct {
 	wire     map[string]uint8
 	tags     map[string]tagEdit
 	untagged map[string]string
+	sources  map[string][]byte
 	warnings []string
 }
 
@@ -93,6 +95,7 @@ func newRenameState(opts *renameOptions) *renameState {
 		wire:     map[string]uint8{},
 		tags:     map[string]tagEdit{},
 		untagged: map[string]string{},
+		sources:  map[string][]byte{},
 	}
 }
 

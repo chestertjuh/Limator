@@ -368,8 +368,10 @@ func renameCommand(root string, opt map[string]string) error {
 	case "", "no":
 	case "yes":
 		opts.WireTag = true
+	case "anon":
+		opts.WireTag, opts.WireAnon = true, true
 	default:
-		return errors.New("-wiretag takes yes or no")
+		return errors.New("-wiretag takes yes, anon or no")
 	}
 	opts.Patterns = strings.Fields(strings.ReplaceAll(opt["-patterns"], ";", " "))
 	if len(opts.Patterns) == 0 {

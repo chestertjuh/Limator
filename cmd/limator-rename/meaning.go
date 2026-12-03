@@ -182,8 +182,10 @@ func (s *renameState) checkMeaning(fset *token.FileSet, cp *checkedPackage, idx 
 							}
 							s.untagged[key] = name
 						case len(fl.Names) > 1:
-							s.drop(key, "the field shares its line with another name, so one json tag cannot keep both names")
-							continue
+							if !s.planSplit(fset, info, fl) {
+								s.drop(key, "the field shares its line with another name and its type cannot be copied, so one json tag cannot keep both names")
+								continue
+							}
 						case !s.planTag(fset, fl, key, o.Name()):
 							s.drop(key, "the struct tag of the field cannot be read, so no json tag can be added")
 							continue

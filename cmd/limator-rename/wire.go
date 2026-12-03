@@ -7,6 +7,8 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -173,4 +175,126 @@ func withJSONName(tag, name string) (string, bool) {
 		return `json:"` + name + `"`, true
 	}
 	return strings.TrimRight(tag, " ") + ` json:"` + name + `"`, true
+}
+
+// source returns the text of a file of the module, read once.
+func (s *renameState) source(rel string) ([]byte, error) {
+	if b, ok := s.sources[rel]; ok {
+		return b, nil
+	}
+	b, err := os.ReadFile(filepath.Join(s.opts.Root, filepath.FromSlash(rel)))
+	if err == nil {
+		s.sources[rel] = b
+	}
+	return b, err
+}
+
+// planSplit turns a field line with several names that needs a json tag (Groen, Totaal int) into one field per
+// name, each with its own tag. It copies the type text once per name, so it only does so when no identifier in the
+// type can be renamed itself; otherwise it reports false and the names keep theirs. The names of the line are
+// linked: a split that is only partly applied would leave one tag on several names.
+func (s *renameState) planSplit(fset *token.FileSet, info *types.Info, fl *ast.Field) bool {
+	copyable := true
+	ast.Inspect(fl.Type, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok || !copyable {
+			return copyable
+		}
+		o := info.Uses[id]
+		if o == nil {
+			copyable = false
+			return false
+		}
+		if _, isPkg := o.(*types.PkgName); isPkg {
+			return true
+		}
+		if _, _, _, ours := s.keyOf(fset, o.Pos()); ours {
+			copyable = false
+		}
+		return copyable
+	})
+	if !copyable {
+		return false
+	}
+	_, file, typeStart, ok1 := s.keyOf(fset, fl.Type.Pos())
+	_, _, typeEnd, ok2 := s.keyOf(fset, fl.Type.End())
+	if !ok1 || !ok2 {
+		return false
+	}
+	src, err := s.source(file)
+	if err != nil || typeEnd > len(src) {
+		return false
+	}
+	typeText := string(src[typeStart:typeEnd])
+	tagFor := func(name string, exported bool) (string, bool) {
+		value := ""
+		if fl.Tag != nil {
+			v, err := strconv.Unquote(fl.Tag.Value)
+			if err != nil {
+				return "", false
+			}
+			value = v
+		}
+		if !exported {
+			if fl.Tag == nil {
+				return "", true
+			}
+			return fl.Tag.Value, true
+		}
+		next, ok := withJSONName(value, name)
+		if !ok {
+			return "", false
+		}
+		if fl.Tag == nil || strings.HasPrefix(fl.Tag.Value, "`") {
+			if !strings.Contains(next, "`") {
+				return "`" + next + "`", true
+			}
+		}
+		return strconv.Quote(next), true
+	}
+	keys := make([]string, len(fl.Names))
+	edits := map[string]tagEdit{}
+	for i, id := range fl.Names {
+		o := info.Defs[id]
+		if o == nil {
+			return false
+		}
+		k, _, _, ok := s.keyOf(fset, o.Pos())
+		if !ok {
+			return false
+		}
+		keys[i] = k
+		tag, ok := tagFor(id.Name, id.IsExported())
+		if !ok {
+			return false
+		}
+		if i < len(fl.Names)-1 {
+			_, _, from, _ := s.keyOf(fset, id.End())
+			_, _, to, _ := s.keyOf(fset, fl.Names[i+1].Pos())
+			next := " " + typeText
+			if tag != "" {
+				next += " " + tag
+			}
+			edits[k] = tagEdit{file, from, string(src[from:to]), next + "\n"}
+			continue
+		}
+		switch {
+		case fl.Tag != nil && tag != fl.Tag.Value:
+			_, _, off, _ := s.keyOf(fset, fl.Tag.Pos())
+			edits[k] = tagEdit{file, off, fl.Tag.Value, tag}
+		case fl.Tag == nil && tag != "":
+			edits[k] = tagEdit{file, typeEnd, "", " " + tag}
+		}
+	}
+	for k, e := range edits {
+		s.tags[k] = e
+	}
+	for _, a := range keys {
+		for _, b := range keys {
+			if a != b {
+				addTo(s.links, a, b)
+			}
+		}
+	}
+	return true
 }

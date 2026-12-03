@@ -46,6 +46,16 @@ type wireFlow struct {
 	ifaceByName map[string][]string
 	seenType    map[wireSeen]bool
 	seenExpr    map[ast.Expr]uint8
+	structs     []wireStruct
+	identical   map[string][]*types.Struct
+	jsonSeeds   []types.Type
+}
+
+// wireStruct is a struct type written in the source: a named type's struct or an anonymous one.
+type wireStruct struct {
+	id   string
+	t    *types.Struct
+	anon bool
 }
 
 // findWire marks, for one build, every struct of the module whose values reach an encoder. It iterates to a fixed
@@ -54,12 +64,13 @@ type wireFlow struct {
 func (s *renameState) findWire(fset *token.FileSet, all []*checkedPackage) {
 	w := &wireFlow{s: s, fset: fset, inflows: map[string][]wireIn{}, reach: map[string]uint8{},
 		methodName: map[string]string{}, ifaceByName: map[string][]string{},
-		seenType: map[wireSeen]bool{}, seenExpr: map[ast.Expr]uint8{}}
+		seenType: map[wireSeen]bool{}, seenExpr: map[ast.Expr]uint8{}, identical: map[string][]*types.Struct{}}
 	type sink struct {
 		in     wireIn
 		format uint8
 	}
 	var sinks []sink
+	named := map[*ast.StructType]bool{}
 	for _, cp := range all {
 		w.indexMethods(cp)
 		for _, f := range cp.files {
@@ -67,6 +78,12 @@ func (s *renameState) findWire(fset *token.FileSet, all []*checkedPackage) {
 				ctx := w.newCtx(cp, d)
 				ast.Inspect(d, func(n ast.Node) bool {
 					switch x := n.(type) {
+					case *ast.TypeSpec:
+						if st, ok := x.Type.(*ast.StructType); ok {
+							named[st] = true
+						}
+					case *ast.StructType:
+						w.noteStruct(cp, x, !named[x])
 					case *ast.AssignStmt:
 						w.noteAssign(cp, ctx, x.Lhs, x.Rhs)
 					case *ast.ValueSpec:
@@ -94,6 +111,10 @@ func (s *renameState) findWire(fset *token.FileSet, all []*checkedPackage) {
 				})
 			}
 		}
+	}
+	w.linkIdentical()
+	for _, t := range w.jsonSeeds {
+		w.markType(t, wireJSON)
 	}
 	for _, sk := range sinks {
 		w.flow(sk.in, sk.format)
@@ -356,6 +377,9 @@ func (w *wireFlow) markType(t types.Type, format uint8) {
 				return
 			}
 			w.s.wire[id] |= format
+			for _, same := range w.identical[id] {
+				w.markType(same, format)
+			}
 			for i := 0; i < x.NumFields(); i++ {
 				f := x.Field(i)
 				if isDynamic(f.Type()) {
@@ -368,6 +392,65 @@ func (w *wireFlow) markType(t types.Type, format uint8) {
 			return
 		default:
 			return
+		}
+	}
+}
+
+// noteStruct records a struct type written in the source. A struct with a json key in any field tag is a json
+// payload by its own declaration, so it and every struct it carries count as reaching encoding/json even when the
+// path to the encoder is not seen. With -wiretag anon every anonymous struct counts as one too.
+func (w *wireFlow) noteStruct(cp *checkedPackage, st *ast.StructType, anon bool) {
+	t, ok := cp.info.TypeOf(st).(*types.Struct)
+	if !ok {
+		return
+	}
+	id, ok := w.s.structID(w.fset, t)
+	if !ok {
+		return
+	}
+	w.structs = append(w.structs, wireStruct{id, t, anon})
+	if anon && w.s.opts.WireAnon {
+		w.jsonSeeds = append(w.jsonSeeds, t)
+		return
+	}
+	for _, fl := range st.Fields.List {
+		if fl.Tag != nil && hasJSONKey(fl.Tag.Value) {
+			w.jsonSeeds = append(w.jsonSeeds, t)
+			return
+		}
+	}
+}
+
+// linkIdentical ties the fields of an anonymous struct type to those of every identical struct type, named or
+// not. A value of one is assigned to the other (b.Insurance = &struct{...}{}), which only compiles while names and
+// tags stay the same on both sides: they are renamed together or not at all, and reach the same encoders.
+func (w *wireFlow) linkIdentical() {
+	type shape struct {
+		n     int
+		first string
+	}
+	byShape := map[shape][]wireStruct{}
+	for _, ws := range w.structs {
+		sh := shape{ws.t.NumFields(), ws.t.Field(0).Name()}
+		byShape[sh] = append(byShape[sh], ws)
+	}
+	for _, group := range byShape {
+		for i, a := range group {
+			for _, b := range group[i+1:] {
+				if a.id == b.id || !(a.anon || b.anon) || !types.Identical(a.t, b.t) {
+					continue
+				}
+				w.identical[a.id] = append(w.identical[a.id], b.t)
+				w.identical[b.id] = append(w.identical[b.id], a.t)
+				for f := 0; f < a.t.NumFields(); f++ {
+					ka, okA := w.key(a.t.Field(f).Pos())
+					kb, okB := w.key(b.t.Field(f).Pos())
+					if okA && okB && ka != kb {
+						addTo(w.s.links, ka, kb)
+						addTo(w.s.links, kb, ka)
+					}
+				}
+			}
 		}
 	}
 }

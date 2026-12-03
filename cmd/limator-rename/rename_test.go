@@ -581,3 +581,121 @@ func TestFlowModuleEncodesAsExpected(t *testing.T) {
 	}
 	goIn(t, writeModule(t, flowFiles()), "test", "./...")
 }
+
+// anonSource: a named payload with fields of anonymous struct type, one of them filled from a literal of the
+// identical anonymous type, multi-name lines, and anonymous and named structs that never reach an encoder.
+const anonSource = `package anon
+
+import "encoding/json"
+
+type Moment int
+
+type bundel struct {
+	Meld        struct{ Openstaand, Klokken int }
+	Verzekering *struct {
+		Klaar         bool
+		Groen, Totaal int
+		Gaten         []string
+	} ` + "`json:\"verzekering,omitempty\"`" + `
+	Begin, Einde Moment
+}
+
+func vul(b *bundel) {
+	v := &struct {
+		Klaar         bool
+		Groen, Totaal int
+		Gaten         []string
+	}{Klaar: true}
+	b.Verzekering = v
+}
+
+func Bundel() ([]byte, error) {
+	var b bundel
+	b.Meld.Openstaand = 1
+	vul(&b)
+	return json.Marshal(&b)
+}
+
+func Intern() int {
+	t := struct{ Teller int }{Teller: 1}
+	return t.Teller
+}
+
+type Stapel struct {
+	Hoogte int
+}
+
+func Hoog(s Stapel) int { return s.Hoogte }
+
+type rapport struct {
+	Stand struct{ Gereed bool }
+	Code  string ` + "`json:\"code\"`" + `
+}
+
+var _ = rapport{}
+`
+
+const anonTestSource = `package anon
+
+import "testing"
+
+func TestVorm(t *testing.T) {
+	b, err := Bundel()
+	want := ` + "`" + `{"Meld":{"Openstaand":1,"Klokken":0},"verzekering":{"Klaar":true,"Groen":0,"Totaal":0,"Gaten":null},"Begin":0,"Einde":0}` + "`" + `
+	if err != nil || string(b) != want {
+		t.Fatalf("%s %v, want %s", b, err, want)
+	}
+}
+`
+
+const anonWords = "meld\treport\nopenstaand\tpending\nklokken\tbells\nverzekering\tinsurance\nklaar\tready\ngroen\tgreen\n" +
+	"totaal\ttotal\ngaten\tgaps\nbegin\tstart\neinde\tend\nteller\tcounter\nstapel\tstack\nhoogte\theight\n" +
+	"stand\tstate\ngereed\tdone\n"
+
+func anonFiles() map[string]string {
+	return map[string]string{"go.mod": "module anon\n\ngo 1.22\n", "anon.go": anonSource, "anon_test.go": anonTestSource}
+}
+
+// TestRenameWireAnonymousNested: fields of anonymous struct types inside a payload reach json and get tags; the
+// identical anonymous literal that is assigned to the field gets the same names and tags (the module still
+// builds); a multi-name line is split into one tagged field per name, unless its type is a module type.
+func TestRenameWireAnonymousNested(t *testing.T) {
+	src, plan, untagged, dir := runModule(t, anonFiles(), anonWords, map[string]string{"-wiretag": "yes"}, "anon.go")
+	wantIn(t, "source", src,
+		"Report struct {\n\t\tPending int `json:\"Openstaand\"`\n\t\tBells int `json:\"Klokken\"`\n\t} `json:\"Meld\"`",
+		"Insurance *struct {\n\t\tReady bool `json:\"Klaar\"`\n\t\tGreen int `json:\"Groen\"`\n\t\tTotal int `json:\"Totaal\"`\n\t\tGaps []string `json:\"Gaten\"`\n\t} `json:\"verzekering,omitempty\"`",
+		"v := &struct {\n\t\tReady bool `json:\"Klaar\"`\n\t\tGreen int `json:\"Groen\"`\n\t\tTotal int `json:\"Totaal\"`\n\t\tGaps []string `json:\"Gaten\"`\n\t}{Ready: true}",
+		"Begin, Einde Moment",                    // counter-proof: a module type is not copied, the line keeps its names
+		"t := struct{ Counter int }{Counter: 1}", // counter-proof: an anonymous struct outside any payload, no tag
+		"type Stack struct {\n\tHeight int\n}",
+		// a struct with a json key is a payload by declaration, so its nested anonymous struct is one too
+		"State struct {\n\t\tDone bool `json:\"Gereed\"`\n\t} `json:\"Stand\"`",
+	)
+	wantIn(t, "plan", plan, "its type cannot be copied")
+	wantIn(t, "untagged list", untagged, "\t(anonymous)\tTeller\tCounter\n", "\tStapel\tHoogte\tHeight\n")
+	wantNotIn(t, "untagged list", untagged, "Klaar", "Groen", "Totaal", "Gaten", "Openstaand", "Klokken", "Gereed")
+	goIn(t, dir, "vet", ".")
+	goIn(t, dir, "test", ".")
+}
+
+// TestRenameWireTagAnon: -wiretag anon tags every renamed exported field of an anonymous struct, also one that
+// reaches no encoder; a named struct that reaches none still gets no tag.
+func TestRenameWireTagAnon(t *testing.T) {
+	src, _, untagged, dir := runModule(t, anonFiles(), anonWords, map[string]string{"-wiretag": "anon"}, "anon.go")
+	wantIn(t, "source", src,
+		"t := struct {\n\t\tCounter int `json:\"Teller\"`\n\t}{Counter: 1}",
+		"type Stack struct {\n\tHeight int\n}", // counter-proof: named, no path, no tag
+	)
+	wantIn(t, "untagged list", untagged, "\tStapel\tHoogte\tHeight\n")
+	wantNotIn(t, "untagged list", untagged, "Teller")
+	goIn(t, dir, "vet", ".")
+	goIn(t, dir, "test", ".")
+}
+
+// TestAnonModuleEncodesAsExpected is the counter-proof of the byte check: the module's own test passes unrenamed.
+func TestAnonModuleEncodesAsExpected(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not installed")
+	}
+	goIn(t, writeModule(t, anonFiles()), "test", "./...")
+}
