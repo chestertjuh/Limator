@@ -43,7 +43,10 @@ func isIdentByte(c byte) bool {
 // person ("Probeer: opnieuw"); it is marked so, and such a mention is never rewritten.
 func codeMentions(v string) []codeMention {
 	if identLike.MatchString(v) {
-		return []codeMention{{v, 0, false}}
+		// A literal that is exactly a name is as often data (a map key, a value compared with input) as a
+		// reference to code; rewriting it produced duplicate map keys and switch cases in a real module.
+		// It keeps the declaration instead.
+		return []codeMention{{v, 0, true}}
 	}
 	prose := !strings.ContainsAny(v, "{(.") && !strings.Contains(v, "\n\t") && !strings.Contains(v, "\n ")
 	var out []codeMention
