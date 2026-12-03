@@ -192,6 +192,7 @@ func textGuard(root string, exclude []string) (map[string]uint8, error) {
 			return nil
 		}
 		skip := map[*ast.BasicLit]bool{}
+		testFile := strings.HasSuffix(p, "_test.go")
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.Field:
@@ -218,6 +219,14 @@ func textGuard(root string, exclude []string) (map[string]uint8, error) {
 					}
 					if identLike.MatchString(v) {
 						guard[v] |= mentionText
+						if testFile {
+							guard[v] |= mentionTestCode
+						}
+					}
+					if testFile {
+						for _, m := range codeMention.FindAllStringSubmatch(v, -1) {
+							guard[m[1]+m[3]] |= mentionTestCode
+						}
 					}
 					for _, name := range templateNames(v) {
 						guard[name] |= mentionTemplate

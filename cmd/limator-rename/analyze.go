@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"go/types"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -205,7 +206,14 @@ const (
 	mentionText uint8 = 1 << iota
 	mentionTemplate
 	mentionReflect
+	// mentionTestCode: a string literal in a _test.go file names it as code ("g.check(", ".Field", or the bare
+	// name). Tests that read source files look for such fragments; renaming the declaration turns them red, or,
+	// for a test that asserts absence, makes them silently pass.
+	mentionTestCode
 )
+
+// codeMention finds code-like names in a literal: a name directly followed by "(" or directly preceded by ".".
+var codeMention = regexp.MustCompile(`\.([A-Za-z_]\w*)()|\b([A-Za-z_]\w*)\(`)
 
 // textReason says why a mention as text keeps o, or "" when it does not. Fields and methods are kept only for a
 // template or reflection mention; a field called Name was kept before because some label said "Name", which kept
@@ -222,6 +230,8 @@ func (s *renameState) textReason(o types.Object, kind uint8) string {
 		return ""
 	}
 	switch {
+	case kind&mentionTestCode != 0:
+		return "a test names it as code (a source-reading test would no longer find it)"
 	case kind&mentionReflect != 0:
 		return "the name is looked up by reflection (FieldByName or MethodByName)"
 	case kind&mentionTemplate != 0:
