@@ -699,3 +699,142 @@ func TestAnonModuleEncodesAsExpected(t *testing.T) {
 	}
 	goIn(t, writeModule(t, anonFiles()), "test", "./...")
 }
+
+// probeSource is read by its own test as text: the test looks for "g.controleer(" and "Probeer: func".
+const probeSource = `package probe
+
+import (
+	"encoding/gob"
+	"io"
+)
+
+type Gids struct {
+	Teller int
+}
+
+func (g *Gids) controleer() bool { return g.Teller > 0 }
+
+type Stap struct {
+	Probeer func() bool
+}
+
+func Nieuw(g *Gids) Stap {
+	return Stap{
+		Probeer: func() bool { return g.controleer() },
+	}
+}
+
+var melding = "gebruik Wacht( niet"
+
+func Wacht() {}
+
+type Taak struct {
+	Klaar bool
+}
+
+func Bewaar(w io.Writer, t Taak) error { return gob.NewEncoder(w).Encode(t) }
+
+type Werk struct{}
+
+func (Werk) Klaar() bool { return true }
+
+type Poging struct {
+	Herhaal func()
+}
+`
+
+const probeTestSource = `package probe
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+var (
+	ambigu = "w.Klaar()"
+	proza  = "Herhaal: opnieuw"
+)
+
+func TestBronLeest(t *testing.T) {
+	data, err := os.ReadFile("probe.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(data)
+	for _, want := range []string{"g.controleer(", "Probeer: func"} {
+		if !strings.Contains(src, want) {
+			t.Errorf("source lacks %q", want)
+		}
+	}
+}
+`
+
+const probeWords = "gids\tguide\nteller\tcounter\ncontroleer\tcheck\nstap\tstep\nprobeer\ttry\nnieuw\tnew\nwacht\twait\n" +
+	"taak\ttask\nklaar\tdone\nwerk\twork\nherhaal\trepeat\npoging\tattempt\nbewaar\tstore\nmelding\tnotice\n"
+
+func probeFiles() map[string]string {
+	return map[string]string{"go.mod": "module probe\n\ngo 1.22\n", "probe.go": probeSource, "probe_test.go": probeTestSource}
+}
+
+// TestRenameTestTextRewrite: with -testtext rewrite a declaration that only a test names as code is renamed and the
+// test literal follows, so the source-reading test still passes. A non-test literal is not touched, a name whose
+// declarations do not all get the same new name is kept, and a prose literal keeps its declaration.
+func TestRenameTestTextRewrite(t *testing.T) {
+	opts := map[string]string{"-testtext": "rewrite", "-wiretag": "yes"}
+	src, plan, _, dir := runModule(t, probeFiles(), probeWords, opts, "probe.go")
+	tst, err := os.ReadFile(filepath.Join(dir, "probe_test.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIn(t, "source", src, "func (g *Guide) check() bool", "Try: func() bool { return g.check() }",
+		`var notice = "gebruik Wacht( niet"`, // counter-proof: a non-test literal stays as it is
+		"func Wait() {}",
+		"func (Work) Klaar() bool", // counter-proof: Klaar of Taak stays (gob), so the method's new name is not unique
+		"Herhaal func()",           // counter-proof: the only test mention is prose
+	)
+	wantIn(t, "test", string(tst), `"g.check("`, `"Try: func"`, `"w.Klaar()"`, `"Herhaal: opnieuw"`)
+	wantIn(t, "plan", plan, "\ttest-literal\t", "\tcontroleer\tcheck\ttest-literal\t", "\tProbeer\tTry\ttest-literal\t",
+		"the new name is not unique", "reads as prose")
+	goIn(t, dir, "vet", ".")
+	goIn(t, dir, "test", ".")
+
+	// Counter-proof without the option: the new "Name:" form is detected and keeps Probeer, as "name(" keeps controleer.
+	_, plan, _, _ = runModule(t, probeFiles(), probeWords, map[string]string{"-wiretag": "yes"}, "probe.go")
+	for _, name := range []string{"Probeer", "controleer"} {
+		if !regexp.MustCompile(`\t` + name + `\t\w+\tkept\ta test names it as code`).MatchString(plan) {
+			t.Errorf("without -testtext %s is not kept as named by a test:\n%s", name, plan)
+		}
+	}
+	wantNotIn(t, "plan without -testtext", plan, "test-literal")
+}
+
+// TestProbeModuleReadsItself is the counter-proof of the source-reading test: it passes before any rename.
+func TestProbeModuleReadsItself(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not installed")
+	}
+	goIn(t, writeModule(t, probeFiles()), "test", ".")
+}
+
+func TestCodeMentions(t *testing.T) {
+	var got []string
+	for _, m := range codeMentions("g.check( Probeer: func x := 1 a:=b Leeg:") {
+		got = append(got, m.name)
+	}
+	if strings.Join(got, ",") != "check,Probeer,Leeg" {
+		t.Errorf("codeMentions = %v", got)
+	}
+	if ms := codeMentions("Probeer: opnieuw"); len(ms) != 1 || !ms[0].prose {
+		t.Errorf("prose not marked: %+v", ms)
+	}
+	for _, code := range []string{"Probeer: func() {", "Probeer: func", "Probeer: 3", "Probeer:"} {
+		if ms := codeMentions(code); len(ms) == 0 || ms[0].name != "Probeer" || ms[0].prose {
+			t.Errorf("%q: code marked as prose: %+v", code, ms)
+		}
+	}
+	v, off, ok := valueOffsets(`"\tx.Naam("`)
+	if !ok || v != "\tx.Naam(" || off[3] != 5 {
+		t.Errorf("valueOffsets = %q %v %v", v, off, ok)
+	}
+}

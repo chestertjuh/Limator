@@ -8,7 +8,6 @@ import (
 	"go/token"
 	"go/types"
 	"path/filepath"
-	"regexp"
 	"strings"
 )
 
@@ -90,8 +89,17 @@ func (s *renameState) analyze(fset *token.FileSet, cp *checkedPackage, guard map
 			}
 			return
 		}
-		if why := s.textReason(o, guard[o.Name()]); why != "" {
-			s.drop(key, why)
+		kind := guard[o.Name()]
+		if why := s.textReason(o, kind); why != "" {
+			switch {
+			case !s.opts.TestRewrite || kind != mentionTestCode:
+				s.drop(key, why)
+			case s.tests.unsafe[o.Name()]:
+				s.drop(key, "a test names it in a literal that reads as prose or uses escapes, so it is not rewritten")
+			default:
+				// Only tests name it, as code: it is renamed and those test literals follow (resolveWithTests).
+				s.testNamed[key] = true
+			}
 		}
 		s.target[key] = next
 	}
@@ -206,14 +214,11 @@ const (
 	mentionText uint8 = 1 << iota
 	mentionTemplate
 	mentionReflect
-	// mentionTestCode: a string literal in a _test.go file names it as code ("g.check(", ".Field", or the bare
-	// name). Tests that read source files look for such fragments; renaming the declaration turns them red, or,
+	// mentionTestCode: a string literal in a _test.go file names it as code ("g.check(", ".Field", "Field: "
+	// or the bare name; see codeMentions). Tests that read source files look for such fragments; renaming the declaration turns them red, or,
 	// for a test that asserts absence, makes them silently pass.
 	mentionTestCode
 )
-
-// codeMention finds code-like names in a literal: a name directly followed by "(" or directly preceded by ".".
-var codeMention = regexp.MustCompile(`\.([A-Za-z_]\w*)()|\b([A-Za-z_]\w*)\(`)
 
 // textReason says why a mention as text keeps o, or "" when it does not. Fields and methods are kept only for a
 // template or reflection mention; a field called Name was kept before because some label said "Name", which kept

@@ -130,6 +130,16 @@ func (s *renameState) edits(final map[string]string) (map[string][]renameEdit, e
 			perFile[t.file][t.offset] = e
 		}
 	}
+	for _, t := range s.testEdits {
+		if perFile[t.file] == nil {
+			perFile[t.file] = map[int]renameEdit{}
+		}
+		e := renameEdit{t.offset, t.old, t.next}
+		if prev, ok := perFile[t.file][t.offset]; ok && prev != e {
+			return nil, fmt.Errorf("%s:%d: a test literal and a rename at one position (%s and %s)", t.file, t.offset, prev.next, t.next)
+		}
+		perFile[t.file][t.offset] = e
+	}
 	out := map[string][]renameEdit{}
 	for f, m := range perFile {
 		for _, e := range m {
@@ -154,8 +164,10 @@ func applyEdits(src []byte, list []renameEdit) ([]byte, error) {
 
 // textGuard lists names that occur as text, with how they occur: a whole string literal in Go code, a field in a
 // template action (a template file or a Go literal with {{ }}), or a literal handed to FieldByName or MethodByName.
-func textGuard(root string, exclude []string) (map[string]uint8, error) {
+// It also returns, per name, where tests name it as code inside a string literal, for -testtext rewrite.
+func textGuard(root string, exclude []string) (map[string]uint8, *testText, error) {
 	guard := map[string]uint8{}
+	tests := newTestText()
 	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -187,7 +199,8 @@ func textGuard(root string, exclude []string) (map[string]uint8, error) {
 			}
 			return nil
 		}
-		f, err := parser.ParseFile(token.NewFileSet(), p, data, parser.SkipObjectResolution)
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, p, data, parser.SkipObjectResolution)
 		if err != nil {
 			return nil
 		}
@@ -217,16 +230,13 @@ func textGuard(root string, exclude []string) (map[string]uint8, error) {
 					if err != nil {
 						break
 					}
-					if identLike.MatchString(v) {
+					// In a test file a whole-literal name counts as a test naming it as code and nothing else, so a
+					// declaration whose only mentions are in tests can be told apart for -testtext rewrite.
+					if identLike.MatchString(v) && !testFile {
 						guard[v] |= mentionText
-						if testFile {
-							guard[v] |= mentionTestCode
-						}
 					}
 					if testFile {
-						for _, m := range codeMention.FindAllStringSubmatch(v, -1) {
-							guard[m[1]+m[3]] |= mentionTestCode
-						}
+						tests.note(rel, fset.Position(x.Pos()).Offset, x.Value, v, guard)
 					}
 					for _, name := range templateNames(v) {
 						guard[name] |= mentionTemplate
@@ -237,7 +247,7 @@ func textGuard(root string, exclude []string) (map[string]uint8, error) {
 		})
 		return nil
 	})
-	return guard, err
+	return guard, tests, err
 }
 
 // templateNames returns the exported names reached with a dot inside template actions: .Name, $.Name, .X.Name.
@@ -382,6 +392,13 @@ func renameCommand(root string, opt map[string]string) error {
 	default:
 		return errors.New("-wiretag takes yes, anon or no")
 	}
+	switch opt["-testtext"] {
+	case "", "keep":
+	case "rewrite":
+		opts.TestRewrite = true
+	default:
+		return errors.New("-testtext takes keep or rewrite")
+	}
 	opts.Patterns = strings.Fields(strings.ReplaceAll(opt["-patterns"], ";", " "))
 	if len(opts.Patterns) == 0 {
 		opts.Patterns = []string{"./..."}
@@ -405,18 +422,19 @@ func renameCommand(root string, opt map[string]string) error {
 			opts.Exclude = append(opts.Exclude, ex)
 		}
 	}
-	guard, err := textGuard(opts.Root, opts.Exclude)
+	guard, tests, err := textGuard(opts.Root, opts.Exclude)
 	if err != nil {
 		return err
 	}
 	s := newRenameState(opts)
+	s.tests = tests
 	for _, b := range opts.Builds {
 		if err := s.runBuild(b, guard); err != nil {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "build %s %s: %d candidates so far\n", b.GOOS, b.Tags, len(s.target))
 	}
-	final := s.resolve()
+	final := s.resolveWithTests()
 	if err := s.writePlan(final); err != nil {
 		return err
 	}
@@ -452,6 +470,13 @@ func renameCommand(root string, opt map[string]string) error {
 	}
 	fmt.Printf("rename: %d declarations renamed (%d with a json tag added), %d kept with a reason, %d positions in %d files\n",
 		len(final), tagged, len(s.conflict), positions, len(edits))
+	if opts.TestRewrite {
+		names := map[string]bool{}
+		for _, t := range s.testEdits {
+			names[t.old] = true
+		}
+		fmt.Printf("rename: %d mentions in test literals rewritten for %d names (state test-literal in the plan)\n", len(s.testEdits), len(names))
+	}
 	if opts.WireTag {
 		n, file, err := s.writeUntagged(final)
 		if err != nil {
@@ -510,6 +535,16 @@ func (s *renameState) writePlan(final map[string]string) error {
 			}
 		}
 		fmt.Fprintf(&b, "%s\t%s\t%s\t%s\t%s\n", k, s.old[k], next, state, kept)
+	}
+	tes := append([]testEdit(nil), s.testEdits...)
+	sort.Slice(tes, func(i, j int) bool {
+		if tes[i].file != tes[j].file {
+			return tes[i].file < tes[j].file
+		}
+		return tes[i].offset < tes[j].offset
+	})
+	for _, t := range tes {
+		fmt.Fprintf(&b, "%s:%d\t%s\t%s\ttest-literal\t\n", t.file, t.offset, t.old, t.next)
 	}
 	for _, w := range s.warnings {
 		fmt.Fprintf(&b, "#warning\t%s\n", strings.ReplaceAll(w, "\n", " "))

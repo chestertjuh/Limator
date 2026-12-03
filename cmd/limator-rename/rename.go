@@ -20,20 +20,21 @@ type renameBuild struct {
 }
 
 type renameOptions struct {
-	Root     string
-	ListDir  string
-	Patterns []string
-	Words    map[string]string
-	Known    map[string]bool
-	Skip     map[string]bool
-	Only     map[string]bool
-	Exclude  []string
-	Builds   []renameBuild
-	DryRun   bool
-	PlanFile string
-	GuardAll bool
-	WireTag  bool
-	WireAnon bool
+	Root        string
+	ListDir     string
+	Patterns    []string
+	Words       map[string]string
+	Known       map[string]bool
+	Skip        map[string]bool
+	Only        map[string]bool
+	Exclude     []string
+	Builds      []renameBuild
+	DryRun      bool
+	PlanFile    string
+	GuardAll    bool
+	WireTag     bool
+	WireAnon    bool
+	TestRewrite bool
 }
 
 type listedPackage struct {
@@ -62,40 +63,45 @@ type occurrence struct {
 
 // renameState gathers, over every build, what each declaration (keyed by file and offset) would become and why it might not.
 type renameState struct {
-	mu       sync.Mutex
-	opts     *renameOptions
-	target   map[string]string
-	old      map[string]string
-	conflict map[string]string
-	needs    map[string]map[string]bool
-	links    map[string]map[string]bool
-	slots    map[string]map[string]bool
-	occ      map[string]map[occurrence]bool
-	methods  map[string]map[string]bool
-	embedded map[string]string
-	wire     map[string]uint8
-	tags     map[string]tagEdit
-	untagged map[string]string
-	sources  map[string][]byte
-	warnings []string
+	mu        sync.Mutex
+	opts      *renameOptions
+	target    map[string]string
+	old       map[string]string
+	conflict  map[string]string
+	needs     map[string]map[string]bool
+	links     map[string]map[string]bool
+	slots     map[string]map[string]bool
+	occ       map[string]map[occurrence]bool
+	methods   map[string]map[string]bool
+	embedded  map[string]string
+	wire      map[string]uint8
+	tags      map[string]tagEdit
+	untagged  map[string]string
+	sources   map[string][]byte
+	tests     *testText
+	testNamed map[string]bool
+	testEdits []testEdit
+	warnings  []string
 }
 
 func newRenameState(opts *renameOptions) *renameState {
 	return &renameState{
-		opts:     opts,
-		target:   map[string]string{},
-		old:      map[string]string{},
-		conflict: map[string]string{},
-		needs:    map[string]map[string]bool{},
-		links:    map[string]map[string]bool{},
-		slots:    map[string]map[string]bool{},
-		occ:      map[string]map[occurrence]bool{},
-		methods:  map[string]map[string]bool{},
-		embedded: map[string]string{},
-		wire:     map[string]uint8{},
-		tags:     map[string]tagEdit{},
-		untagged: map[string]string{},
-		sources:  map[string][]byte{},
+		opts:      opts,
+		target:    map[string]string{},
+		old:       map[string]string{},
+		conflict:  map[string]string{},
+		needs:     map[string]map[string]bool{},
+		links:     map[string]map[string]bool{},
+		slots:     map[string]map[string]bool{},
+		occ:       map[string]map[occurrence]bool{},
+		methods:   map[string]map[string]bool{},
+		embedded:  map[string]string{},
+		wire:      map[string]uint8{},
+		tags:      map[string]tagEdit{},
+		untagged:  map[string]string{},
+		sources:   map[string][]byte{},
+		tests:     newTestText(),
+		testNamed: map[string]bool{},
 	}
 }
 
