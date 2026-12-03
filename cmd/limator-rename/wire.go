@@ -4,7 +4,6 @@
 package main
 
 import (
-	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -83,140 +82,26 @@ func calleeOf(info *types.Info, call *ast.CallExpr) *types.Func {
 	return fn
 }
 
-func isEmptyInterface(t types.Type) bool {
-	i, ok := t.Underlying().(*types.Interface)
-	return ok && i.Empty()
-}
-
-// findWire marks, for one build, every struct of the module whose values reach an encoder: passed straight to one,
-// or to an any parameter of a function in the module that passes that parameter on to one (writeJSON(w, v any)).
-// One level of helper is followed; a value that reaches an encoder through deeper indirection is not seen.
-func (s *renameState) findWire(fset *token.FileSet, all []*checkedPackage) {
-	type seed struct {
-		t      types.Type
-		format uint8
-	}
-	var seeds []seed
-	helpers := map[string]uint8{}
-	for _, cp := range all {
-		info := cp.info
-		for _, f := range cp.files {
-			for _, d := range f.Decls {
-				params := map[types.Object]int{}
-				fnKey := ""
-				if fd, ok := d.(*ast.FuncDecl); ok {
-					if fo, ok := info.Defs[fd.Name].(*types.Func); ok {
-						fnKey, _, _, _ = s.keyOf(fset, fo.Pos())
-						sig := fo.Type().(*types.Signature)
-						for i := 0; i < sig.Params().Len(); i++ {
-							if p := sig.Params().At(i); isEmptyInterface(p.Type()) && !(sig.Variadic() && i == sig.Params().Len()-1) {
-								params[p] = i
-							}
-						}
-					}
-				}
-				ast.Inspect(d, func(n ast.Node) bool {
-					call, ok := n.(*ast.CallExpr)
-					if !ok {
-						return true
-					}
-					fn := calleeOf(info, call)
-					if fn == nil {
-						return true
-					}
-					i, format := sinkArg(fn)
-					if i < 0 || i >= len(call.Args) {
-						return true
-					}
-					arg := ast.Unparen(call.Args[i])
-					if t := info.TypeOf(arg); t != nil {
-						seeds = append(seeds, seed{t, format})
-					}
-					if id, ok := arg.(*ast.Ident); ok && fnKey != "" {
-						if pi, ok := params[info.Uses[id]]; ok {
-							helpers[fmt.Sprintf("%s#%d", fnKey, pi)] |= format
-						}
-					}
-					return true
-				})
-			}
-		}
-	}
-	if len(helpers) > 0 {
-		for _, cp := range all {
-			for _, f := range cp.files {
-				ast.Inspect(f, func(n ast.Node) bool {
-					call, ok := n.(*ast.CallExpr)
-					if !ok {
-						return true
-					}
-					fn := calleeOf(cp.info, call)
-					if fn == nil {
-						return true
-					}
-					k, _, _, ok := s.keyOf(fset, fn.Pos())
-					if !ok {
-						return true
-					}
-					for i, a := range call.Args {
-						if format := helpers[fmt.Sprintf("%s#%d", k, i)]; format != 0 {
-							if t := cp.info.TypeOf(a); t != nil {
-								seeds = append(seeds, seed{t, format})
-							}
-						}
-					}
-					return true
-				})
-			}
-		}
-	}
-	seen := map[wireSeen]bool{}
-	for _, sd := range seeds {
-		s.markWire(fset, sd.t, sd.format, seen)
-	}
-}
-
-type wireSeen struct {
-	t      types.Type
-	format uint8
-}
-
-// markWire marks every struct of the module that a value of type t carries: through pointers, slices, arrays, maps
-// and the fields of other structs, as the encoder walks them.
-func (s *renameState) markWire(fset *token.FileSet, t types.Type, format uint8, seen map[wireSeen]bool) {
-	for t != nil {
-		if seen[wireSeen{t, format}] {
-			return
-		}
-		seen[wireSeen{t, format}] = true
-		switch x := t.(type) {
+// isDynamic says whether a value of type t can hold values of other types: an interface, or a pointer, slice,
+// array or map of one (v ...any, map[string]any). Only through such a value can a struct travel unseen by its type.
+func isDynamic(t types.Type) bool {
+	for depth := 0; depth < 8 && t != nil; depth++ {
+		switch u := t.Underlying().(type) {
+		case *types.Interface:
+			return true
 		case *types.Pointer:
-			t = x.Elem()
+			t = u.Elem()
 		case *types.Slice:
-			t = x.Elem()
+			t = u.Elem()
 		case *types.Array:
-			t = x.Elem()
+			t = u.Elem()
 		case *types.Map:
-			s.markWire(fset, x.Key(), format, seen)
-			t = x.Elem()
-		case *types.Alias:
-			t = types.Unalias(x)
-		case *types.Named:
-			t = x.Underlying()
-		case *types.Struct:
-			id, ours := s.structID(fset, x)
-			if !ours {
-				return
-			}
-			s.wire[id] |= format
-			for i := 0; i < x.NumFields(); i++ {
-				s.markWire(fset, x.Field(i).Type(), format, seen)
-			}
-			return
+			t = u.Elem()
 		default:
-			return
+			return false
 		}
 	}
+	return false
 }
 
 // structID names a struct type by the position of its first field, which is the same in every build, in every

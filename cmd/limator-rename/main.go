@@ -23,7 +23,8 @@ words.tsv holds "word<TAB>translation" per line; a key may be two or three words
 -guard all keeps every exported name that appears as text anywhere; by default a field or method is kept only
 when a template action or FieldByName/MethodByName names it.
 -wiretag yes renames an exported field without a json name too, and writes json:"OldName" on it when its struct
-reaches encoding/json, so the encoded form stays the same.
+reaches encoding/json, so the encoded form stays the same; fields renamed without a tag are listed in
+<plan>.untagged.tsv for review.
 Changed files can be taken back with: limator undo <dir>`)
 	os.Exit(2)
 }

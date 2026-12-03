@@ -218,17 +218,36 @@ var spaces = regexp.MustCompile(`(\S)[ \t]+`)
 // made single, so gofmt alignment does not matter), the plan and the folder.
 func runWire(t *testing.T, extra map[string]string) (string, string, string) {
 	t.Helper()
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
-	}
+	files := map[string]string{"go.mod": "module wire\n\ngo 1.22\n", "wire.go": wireSource, "wire_test.go": wireTestSource}
+	src, plan, _, dir := runModule(t, files, wireWords, extra, "wire.go")
+	return src, plan, dir
+}
+
+func writeModule(t *testing.T, files map[string]string) string {
+	t.Helper()
 	dir := t.TempDir()
-	for name, body := range map[string]string{"go.mod": "module wire\n\ngo 1.22\n", "wire.go": wireSource, "wire_test.go": wireTestSource} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+	for name, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
+	return dir
+}
+
+// runModule renames a fresh copy of a module and returns the source of one file (blanks made single), the plan,
+// the list of fields renamed without a tag (plan.untagged.tsv, empty when absent) and the folder.
+func runModule(t *testing.T, files map[string]string, wordList string, extra map[string]string, show string) (string, string, string, string) {
+	t.Helper()
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not installed")
+	}
+	dir := writeModule(t, files)
 	words := filepath.Join(t.TempDir(), "words.tsv")
-	if err := os.WriteFile(words, []byte(wireWords), 0o644); err != nil {
+	if err := os.WriteFile(words, []byte(wordList), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	home := t.TempDir()
@@ -242,12 +261,13 @@ func runWire(t *testing.T, extra map[string]string) (string, string, string) {
 	if err := renameCommand(dir, opt); err != nil {
 		t.Fatal(err)
 	}
-	src, err := os.ReadFile(filepath.Join(dir, "wire.go"))
+	src, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(show)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	p, _ := os.ReadFile(plan)
-	return spaces.ReplaceAllString(string(src), "$1 "), string(p), dir
+	u, _ := os.ReadFile(strings.TrimSuffix(plan, ".tsv") + ".untagged.tsv")
+	return spaces.ReplaceAllString(string(src), "$1 "), string(p), string(u), dir
 }
 
 func goIn(t *testing.T, dir string, args ...string) {
@@ -367,4 +387,197 @@ func TestTemplateNames(t *testing.T) {
 	if n := templateNames("Name and .Name outside braces"); len(n) != 0 {
 		t.Errorf("text outside an action counted: %v", n)
 	}
+}
+
+// flowSource pairs each path to encoding/json with the same path ending in fmt, which encodes nothing.
+const flowSource = `package flow
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+
+	"flow/out"
+)
+
+func stap2(v any) ([]byte, error) { return json.Marshal(v) }
+
+func stap1(v any) ([]byte, error) {
+	x := v
+	return stap2(x)
+}
+
+type Keten struct {
+	Schakel string
+}
+
+func Ketting() ([]byte, error) { return stap1(Keten{Schakel: "a"}) }
+
+func logStap2(v any) { fmt.Println(v) }
+
+func logStap1(v any) { logStap2(v) }
+
+type Spoor struct {
+	Punt int
+}
+
+func Volg() { logStap1(Spoor{Punt: 1}) }
+
+type Pakket struct {
+	Gewicht int
+}
+
+func Verstuur(w io.Writer) error { return out.Schrijf(w, &Pakket{Gewicht: 1}) }
+
+type Doos struct {
+	Breedte int
+}
+
+func Toon() { out.Druk(Doos{Breedte: 2}) }
+
+type Regel struct {
+	Tekst string
+}
+
+func Kaart() ([]byte, error) { return json.Marshal(map[string]any{"regel": Regel{Tekst: "x"}}) }
+
+type Notitie struct {
+	Zin string
+}
+
+func LogKaart() { fmt.Println(map[string]any{"n": Notitie{Zin: "y"}}) }
+
+type omslag struct {
+	Data any ` + "`json:\"data\"`" + `
+}
+
+type Inhoud struct {
+	Waarde int
+}
+
+func Envelop() ([]byte, error) { return json.Marshal(omslag{Data: Inhoud{Waarde: 2}}) }
+
+type hoes struct {
+	Data any
+}
+
+type Kern struct {
+	Getal int
+}
+
+func LogHoes() { fmt.Println(hoes{Data: Kern{Getal: 1}}) }
+
+type Schrijver interface{ Leg(v any) error }
+
+type jsonSchrijver struct{ w io.Writer }
+
+func (j jsonSchrijver) Leg(v any) error { return json.NewEncoder(j.w).Encode(v) }
+
+type Melding struct {
+	Niveau int
+}
+
+func Meld(s Schrijver) error { return s.Leg(Melding{Niveau: 3}) }
+
+type Noteerder interface{ Noteer(v any) }
+
+type fmtNoteerder struct{}
+
+func (fmtNoteerder) Noteer(v any) { fmt.Println(v) }
+
+type Krabbel struct {
+	Lijn int
+}
+
+func Krabbel1(n Noteerder) { n.Noteer(Krabbel{Lijn: 4}) }
+`
+
+const flowOutSource = `package out
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+)
+
+func Schrijf(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	return enc.Encode(v)
+}
+
+func Druk(v any) { fmt.Println(v) }
+`
+
+const flowTestSource = `package flow
+
+import (
+	"bytes"
+	"testing"
+)
+
+func TestVorm(t *testing.T) {
+	check := func(b []byte, err error, want string) {
+		t.Helper()
+		if err != nil || string(b) != want {
+			t.Fatalf("%s %v, want %s", b, err, want)
+		}
+	}
+	b, err := Ketting()
+	check(b, err, ` + "`" + `{"Schakel":"a"}` + "`" + `)
+	b, err = Kaart()
+	check(b, err, ` + "`" + `{"regel":{"Tekst":"x"}}` + "`" + `)
+	b, err = Envelop()
+	check(b, err, ` + "`" + `{"data":{"Waarde":2}}` + "`" + `)
+	var w bytes.Buffer
+	err = Verstuur(&w)
+	check(w.Bytes(), err, ` + "`" + `{"Gewicht":1}` + "`" + `+"\n")
+	w.Reset()
+	err = Meld(jsonSchrijver{&w})
+	check(w.Bytes(), err, ` + "`" + `{"Niveau":3}` + "`" + `+"\n")
+}
+`
+
+const flowWords = "keten\tchain\nschakel\tlink\nspoor\ttrack\npunt\tpoint\npakket\tparcel\ngewicht\tweight\ndoos\tbox\n" +
+	"breedte\twidth\nregel\trule\ntekst\ttext\nnotitie\tnote\nzin\tsentence\ninhoud\tcontent\nwaarde\tvalue\nkern\tcore\n" +
+	"getal\tnumber\nmelding\tnotice\nniveau\tlevel\nkrabbel\tscribble\nlijn\tline\n"
+
+func flowFiles() map[string]string {
+	return map[string]string{"go.mod": "module flow\n\ngo 1.22\n", "flow.go": flowSource, "flow_test.go": flowTestSource,
+		"out/out.go": flowOutSource}
+}
+
+// TestRenameWireFlow: a struct reaches encoding/json through a two-level helper chain with a local variable, a
+// helper in another package that encodes through a variable, a map[string]any wrapper, an envelope with Data any and
+// an interface method. Each gets its tag; the same shape ending in fmt.Println is renamed without one and listed.
+func TestRenameWireFlow(t *testing.T) {
+	src, plan, untagged, dir := runModule(t, flowFiles(), flowWords, map[string]string{"-wiretag": "yes"}, "flow.go")
+	wantIn(t, "source", src,
+		"Link string `json:\"Schakel\"`",           // two-level chain
+		"Weight int `json:\"Gewicht\"`",            // helper in another package
+		"Text string `json:\"Tekst\"`",             // map[string]any wrapper
+		"Value int `json:\"Waarde\"`",              // envelope with Data any
+		"Level int `json:\"Niveau\"`",              // interface method
+		"type Track struct {\n\tPoint int\n}",      // counter-proof: chain ending in fmt
+		"type Box struct {\n\tWidth int\n}",        // counter-proof: other package, fmt
+		"type Note struct {\n\tSentence string\n}", // counter-proof: map wrapper printed
+		"type Core struct {\n\tNumber int\n}",      // counter-proof: envelope printed
+		"type Scribble struct {\n\tLine int\n}",    // counter-proof: interface method that prints
+	)
+	wantIn(t, "plan", plan, "\trenamed+tag\t")
+	wantIn(t, "untagged list", untagged, "position\tstruct\tfield\tnew\n",
+		"\tSpoor\tPunt\tPoint\n", "\tDoos\tBreedte\tWidth\n", "\tNotitie\tZin\tSentence\n", "\tKern\tGetal\tNumber\n", "\tKrabbel\tLijn\tLine\n")
+	wantNotIn(t, "untagged list", untagged, "Schakel", "Gewicht", "Tekst", "Waarde", "Niveau")
+	if n := strings.Count(untagged, "\n"); n != 6 {
+		t.Errorf("untagged list has %d lines, want a header and 5:\n%s", n, untagged)
+	}
+	goIn(t, dir, "vet", "./...")
+	goIn(t, dir, "test", "./...")
+}
+
+// TestFlowModuleEncodesAsExpected is the counter-proof of the byte check: the module's own test passes unrenamed.
+func TestFlowModuleEncodesAsExpected(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not installed")
+	}
+	goIn(t, writeModule(t, flowFiles()), "test", "./...")
 }

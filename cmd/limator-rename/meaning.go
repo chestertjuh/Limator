@@ -110,8 +110,15 @@ func (s *renameState) checkMeaning(fset *token.FileSet, cp *checkedPackage, idx 
 		s.drop(key, why)
 	}
 
+	structName := map[*ast.StructType]string{}
 	for _, f := range cp.files {
 		ast.Inspect(f, func(n ast.Node) bool {
+			if ts, ok := n.(*ast.TypeSpec); ok {
+				if st, ok := ts.Type.(*ast.StructType); ok {
+					structName[st] = ts.Name.Name
+				}
+				return true
+			}
 			st, ok := n.(*ast.StructType)
 			if !ok {
 				return true
@@ -167,7 +174,13 @@ func (s *renameState) checkMeaning(fset *token.FileSet, cp *checkedPackage, idx 
 							continue
 						case wire&wireJSON == 0 && !mixed && !hasJSONKey(tag):
 							// No path to encoding/json was found, no sibling has a json name and the field itself
-							// carries no json options: an internal struct.
+							// carries no json options: an internal struct. Listed for review, since a path the analysis
+							// misses would change the encoded form.
+							name := structName[st]
+							if name == "" {
+								name = "(anonymous)"
+							}
+							s.untagged[key] = name
 						case len(fl.Names) > 1:
 							s.drop(key, "the field shares its line with another name, so one json tag cannot keep both names")
 							continue

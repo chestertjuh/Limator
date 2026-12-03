@@ -74,6 +74,7 @@ type renameState struct {
 	embedded map[string]string
 	wire     map[string]uint8
 	tags     map[string]tagEdit
+	untagged map[string]string
 	warnings []string
 }
 
@@ -91,6 +92,7 @@ func newRenameState(opts *renameOptions) *renameState {
 		embedded: map[string]string{},
 		wire:     map[string]uint8{},
 		tags:     map[string]tagEdit{},
+		untagged: map[string]string{},
 	}
 }
 

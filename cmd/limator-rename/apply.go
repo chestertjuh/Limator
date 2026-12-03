@@ -441,6 +441,13 @@ func renameCommand(root string, opt map[string]string) error {
 	}
 	fmt.Printf("rename: %d declarations renamed (%d with a json tag added), %d kept with a reason, %d positions in %d files\n",
 		len(final), tagged, len(s.conflict), positions, len(edits))
+	if opts.WireTag {
+		n, file, err := s.writeUntagged(final)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("rename: %d exported fields without a json name renamed WITHOUT a tag, because no path to encoding/json was found; review them%s\n", n, file)
+	}
 	if len(s.warnings) > 0 {
 		fmt.Printf("rename: %d test packages had type errors; their uses are counted, check with go vet\n", len(s.warnings))
 	}
@@ -497,4 +504,30 @@ func (s *renameState) writePlan(final map[string]string) error {
 		fmt.Fprintf(&b, "#warning\t%s\n", strings.ReplaceAll(w, "\n", " "))
 	}
 	return os.WriteFile(s.opts.PlanFile, []byte(b.String()), 0o644)
+}
+
+// writeUntagged lists the fields -wiretag renamed without a tag, next to the plan as <plan>.untagged.tsv. These are
+// the renames that rest on the analysis finding no path to an encoder, so a person should look them over.
+func (s *renameState) writeUntagged(final map[string]string) (int, string, error) {
+	var keys []string
+	for k := range s.untagged {
+		if _, renamed := final[k]; !renamed {
+			continue
+		}
+		if _, tagged := s.tags[k]; tagged {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if s.opts.PlanFile == "" {
+		return len(keys), "", nil
+	}
+	file := strings.TrimSuffix(s.opts.PlanFile, ".tsv") + ".untagged.tsv"
+	var b strings.Builder
+	b.WriteString("position\tstruct\tfield\tnew\n")
+	for _, k := range keys {
+		fmt.Fprintf(&b, "%s\t%s\t%s\t%s\n", k, s.untagged[k], s.old[k], final[k])
+	}
+	return len(keys), " in " + file, os.WriteFile(file, []byte(b.String()), 0o644)
 }
