@@ -12,12 +12,19 @@ import { fileURLToPath } from 'node:url';
 
 const USAGE = `usage:
   node ts/ts-rename.mjs <dir> -words words.tsv [-known words.txt] [-skip names.txt] [-exclude dir;dir]
-                        [-p tsconfig.json] [-props yes] [-n yes] [-o plan.tsv]
+                        [-p tsconfig.json] [-props yes] [-include glob;glob] [-tests glob;glob]
+                        [-testtext rewrite] [-n yes] [-o plan.tsv]
 
 words.tsv holds "word<TAB>translation" per line; a key may be two or three words, and "=name" replaces a whole
 identifier. -known lists words that must be translated: a name with such a word and no translation keeps its name.
 Property names (interface and type members, object literal keys, class members, enum members) keep their names
 unless -props yes is given; even then a property that reaches JSON, fetch or an api function keeps its name.
+-include adds files outside the tsconfig (scripts/**/*.mjs) to the program, so references in them move along.
+Files matching -tests (default: the -include globs and **/*.test.*) are read for names written as code in string,
+template and regular expression literals (".name", "name(", "<Name", "name: ", a literal that is exactly a name
+with a capital inside) and in property reads the language service cannot follow (mod.name on a value of type
+any). Such a name keeps its declaration; with -testtext rewrite it is renamed and those mentions follow, when
+every declaration of that name gets the same new name. The plan lists each rewrite as test-literal.
 The typescript package is taken from <dir>/node_modules/typescript, or from TS_RENAME_TYPESCRIPT.
 After writing, the project is type checked; when it has more errors than before, every file is restored.
 Changed files can also be taken back with: limator undo <dir>`;
@@ -189,6 +196,244 @@ export function loadProject(ts, root, configFile) {
   return { configPath, files: parsed.fileNames, options, refs: parsed.projectReferences, parseErrors: parsed.errors };
 }
 
+// globRegExp turns "scripts/**/*.mjs" into a pattern for a slash-separated path relative to the folder.
+export function globRegExp(glob) {
+  let re = '';
+  const g = glob.trim().replaceAll('\\', '/').replace(/^\.\//, '');
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (c === '*' && g[i + 1] === '*') {
+      if (g[i + 2] === '/') { re += '(?:.*/)?'; i += 2; } else { re += '.*'; i += 1; }
+    } else if (c === '*') re += '[^/]*';
+    else if (c === '?') re += '[^/]';
+    else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp('^' + re + '$', 'i');
+}
+
+const splitGlobs = (s) => (s || '').split(';').map((g) => g.trim()).filter(Boolean);
+
+// sourceFiles lists the files under root (relative, with slashes), without node_modules, .next and dot folders.
+function sourceFiles(root) {
+  const out = [];
+  const walk = (dir, rel) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.name === 'node_modules' || e.name.startsWith('.')) continue;
+      const r = rel ? rel + '/' + e.name : e.name;
+      if (e.isDirectory()) walk(path.join(dir, e.name), r);
+      else if (e.isFile()) out.push(r);
+    }
+  };
+  walk(root, '');
+  return out;
+}
+
+// matchingFiles lists the files a glob names, relative to root; a glob that starts with "../" reaches a folder
+// next to it (tools of the repository that read the project's sources), and its files keep that "../" prefix.
+export function matchingFiles(root, globs) {
+  const out = new Set();
+  for (const g of globs) {
+    const up = /^((?:\.\.\/)*)/.exec(g.replaceAll('\\', '/'))[1];
+    const base = path.resolve(root, up || '.');
+    const re = globRegExp(g.replaceAll('\\', '/'));
+    for (const r of sourceFiles(base)) {
+      const rel = path.relative(root, path.join(base, ...r.split('/'))).split(path.sep).join('/');
+      if (re.test(rel)) out.add(rel);
+    }
+  }
+  return [...out];
+}
+
+const JS_EXT = /\.(js|jsx|mjs|cjs)$/i;
+
+// addIncludes puts extra files (tests, lint rules, scripts outside the tsconfig) in the program, so references in
+// them move along. JavaScript among them turns allowJs on without checkJs, so it adds no type errors of its own.
+export function addIncludes(project, root, globs) {
+  const have = new Set(project.files.map((f) => path.resolve(f).toLowerCase()));
+  for (const rel of matchingFiles(root, globs)) {
+    if (!/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(rel) || /\.d\.[mc]?ts$/i.test(rel)) continue;
+    const abs = path.join(root, ...rel.split('/'));
+    if (have.has(abs.toLowerCase())) continue;
+    have.add(abs.toLowerCase());
+    project.files.push(abs.split(path.sep).join('/'));
+    if (JS_EXT.test(rel)) project.options = { ...project.options, allowJs: true, checkJs: false };
+  }
+  return project;
+}
+
+// ---- names that tests write as code inside literals (the TypeScript side of testtext.go) ----
+
+const IDENT_START = /[\p{L}_$]/u;
+const IDENT_PART = /[\p{L}\p{N}_$]/u;
+const WHOLE_IDENT = /^[\p{L}_$][\p{L}\p{N}_$]*$/u;
+
+// codeFollows says whether the text after "name:" starts like a value: nothing, a quote, digit, bracket, an arrow
+// or a keyword that starts a value. "rename: func" in a test is code; "Probeer: opnieuw" is a sentence.
+function codeFollows(rest) {
+  rest = rest.replace(/^[ \t]+/, '');
+  if (rest === '' || '"\'`0123456789[{(&*-!<'.includes(rest[0])) return true;
+  const word = /^[\p{L}\p{N}_$]*/u.exec(rest)[0];
+  return ['function', 'async', 'true', 'false', 'null', 'undefined', 'new', 'typeof', 'await'].includes(word);
+}
+
+// codeMentions returns the names a literal names as code, as offsets in its raw source text: ".name", "name(" (or
+// "name\(" in a regular expression), "<Name" and "</Name" for a component, "name:" followed by a blank or the end,
+// and a literal that is exactly a name with a capital inside it ("zetMelding", "KaartKop"). A single word as the
+// whole literal ("kaart", "Kaart") is data: a key, a label or a value compared with input. A "name:" in a literal
+// without any of { ( . or an indented line, and not followed by a value, reads as prose and is marked so.
+export function codeMentions(raw, value, isRegex = false) {
+  const camel = (name) => /\p{Lu}/u.test(Array.from(name).slice(1).join('')) && /\p{Ll}/u.test(name);
+  if (WHOLE_IDENT.test(value)) {
+    // Searched for in a source file, a capitalized word is a component or a type ("Schakelknop"); a lower-case
+    // word is data.
+    if (!camel(value) && !isUpperR(value[0])) return [];
+    const at = raw.indexOf(value);
+    return at > 0 && raw.slice(at, at + value.length) === value ? [{ name: value, start: at, prose: false, kind: 'any' }] : [];
+  }
+  // A path, a URL, a query or a dotted key ("../lib/x.ts", "?tab=a&dialoog=b", "vloot.kol.titel") is data.
+  if (!isRegex && /^[\p{L}\p{N}_$@.\/:?&=%#+-]*$/u.test(value)) return [];
+  // A code fragment: a regular expression, or a string with code punctuation or a keyword. Every name in it is code
+  // (tests match whole lines: /const \[bestand, zetBestand\] = useState\(false\)/), except a word or dotted key
+  // that stands between quotes, which is a string of the source ('t("vloot.kol.titel")', 'soort === "cert"').
+  // Parentheses alone do not make code: "Klaar (voor nu)" is a sentence, "kies(n)" is a call.
+  // ".tsx" in "status.tsx" is a file name, not a member.
+  // A regular expression of words ("/pas d'agent/i", "/lengte van een lijst/") is a sentence too.
+  const plain = isRegex ? value.replace(/\\(.)/g, '$1') : value;
+  const fragment = /[={}[\]]|&&|\|\||=>|<\/?\p{L}|[\p{L}\p{N}_$]\(|\.(?!(tsx?|mts|mjs|jsx?|json|css|go|md|txt)\b)[\p{L}_$]|\b(function|const|let|var|return|export|import|await|type|interface|class|enum)\b/u.test(plain);
+  const prose = !/[{(.]/.test(value) && !value.includes('\n\t') && !value.includes('\n ');
+  const out = [];
+  const end = raw.endsWith('${') ? raw.length - 2 : raw.length - 1;
+  // Pairs of quotes inside a fragment are strings of the source (keys, labels, sentences), unless what stands
+  // between them is code joining two strings: '/taken\/" \+ taakId \+ "\/eigenaar/' starts inside a string.
+  const strings = [];
+  let open = -1, q = '';
+  for (let i = 1; i < end; i++) {
+    let c = raw[i];
+    if (c === '\\') {
+      c = raw[++i];
+      if (c === undefined || !'"\'`'.includes(c)) continue;
+    }
+    if (!'"\'`'.includes(c)) continue;
+    if (open < 0) { open = i; q = c; } else if (c === q) {
+      if (!/\+|\$\{/.test(raw.slice(open + 1, i))) strings.push([open, i]);
+      open = -1;
+    }
+  }
+  // A quote that is still open at the end opened a string of the source that the fragment cuts off.
+  if (open >= 0 && !/\+|\$\{/.test(raw.slice(open + 1, end))) strings.push([open, end]);
+  const inString = (s) => strings.some(([a, b]) => s > a && s < b);
+  for (let i = 1; i < end;) {
+    const c = raw[i];
+    if (c === '\\') { i += 2; continue; }
+    if (!IDENT_START.test(c)) { i++; continue; }
+    const s = i;
+    while (i < end && IDENT_PART.test(raw[i])) i++;
+    if (fragment && inString(s)) continue;
+    // "dialoog=configuratie" without blanks is a query parameter of an address, not an assignment.
+    if (raw[i] === '=' && IDENT_START.test(raw[i + 1] || '') || raw[s - 1] === '=' && IDENT_PART.test(raw[s - 2] || '')) continue;
+    const name = raw.slice(s, i);
+    const before = raw[s - 1], after = raw[i];
+    // The kind says what the fragment can mean: ".name" a member or an export read through a module object,
+    // "name(" a call of any function, "<Name" a component, any other name in a fragment anything.
+    if (before === '.' && raw[s - 2] !== '.') out.push({ name, start: s, prose: false, kind: 'member' });
+    // "name\(" is the regular expression form, "name\\(" the same written in a string for new RegExp.
+    else if (after === '(' || raw.slice(i, i + 2) === '\\(' || raw.slice(i, i + 3) === '\\\\(') out.push({ name, start: s, prose: false, kind: 'call' });
+    else if (isUpperR(name[0]) && (before === '<' || raw.slice(s - 2, s) === '</')) out.push({ name, start: s, prose: false, kind: 'tag' });
+    // A name with a capital inside ("controleerOnboardingVoor") is code even in a literal without punctuation.
+    else if (fragment || camel(name)) out.push({ name, start: s, prose: false, kind: 'any' });
+    else if (after === ':' && (i + 1 === end || raw[i + 1] === ' ' || raw[i + 1] === '\t')) {
+      out.push({ name, start: s, prose: prose && !codeFollows(raw.slice(i + 1, end)), kind: 'member' });
+    }
+  }
+  return out;
+}
+
+// A mention of a kind can refer to declarations of these categories: a member fragment never means a local.
+const MENTION_REACHES = { member: new Set(['prop', 'top']), call: new Set(['prop', 'top', 'local']),
+  tag: new Set(['prop', 'top', 'local']), any: new Set(['prop', 'top', 'local']), bind: new Set(['prop', 'top']) };
+
+const READS_SOURCE = /\b(readFileSync|readFile|readdirSync)\b/;
+const SEARCH_METHODS = new Set(['includes', 'indexOf', 'lastIndexOf', 'match', 'matchAll', 'search', 'startsWith', 'endsWith',
+  'split', 'replace', 'replaceAll']);
+const EQUALITY = /^(equal|strictEqual|deepEqual|deepStrictEqual|notEqual|notStrictEqual|notDeepEqual|notDeepStrictEqual)$/;
+
+// literalSearchesSource says whether a literal of a test is matched against source text (a code fragment) or
+// compared with a value the code produces (data). Measured on a real tree: rewriting expected values such as
+// '?tab=agents&dialog=installeren' or "/2 machines nieuw aangemeld/" broke tests whose program output keeps its
+// words, because strings are never renamed.
+function literalSearchesSource(ts, sf, lit, decls) {
+  // A test that builds a path from import.meta.url reads a file, often through a helper module (bronVan(url, naam)).
+  const fileReads = READS_SOURCE.test(sf.text) || /import\.meta\.url/.test(sf.text);
+  if (!fileReads) return false;
+  const fromSource = (expr, depth = 0) => {
+    if (!expr || depth > 4) return true;
+    const text = expr.getText(sf);
+    if (READS_SOURCE.test(text)) return true;
+    if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr) || ts.isAwaitExpression(expr)) return fromSource(expr.expression, depth + 1);
+    if (ts.isIdentifier(expr)) {
+      const d = (decls.get(expr.text) || []).filter((x) => x.pos < expr.pos).pop();
+      if (!d) return true;
+      if (ts.isFunctionDeclaration(d) || ts.isParameter(d)) return true;
+      return d.initializer ? fromSource(d.initializer, depth + 1) : true;
+    }
+    if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) return fromSource(expr.expression, depth + 1);
+    if (ts.isCallExpression(expr)) {
+      if (ts.isPropertyAccessExpression(expr.expression)) return fromSource(expr.expression.expression, depth + 1);
+      if (ts.isIdentifier(expr.expression)) {
+        // A helper of the test file that reads files gives source; a function of the program gives a value.
+        const f = (decls.get(expr.expression.text) || [])[0];
+        if (f && ts.isImportSpecifier(f)) return /^["'](node:)?fs(\/promises)?["']$/.test(f.parent.parent.parent.moduleSpecifier.getText(sf));
+        if (!f || !(ts.isFunctionDeclaration(f) || ts.isVariableDeclaration(f))) return false;
+        // A local helper that reads a file, or that passes source through (zonderCommentaar(bron)).
+        return READS_SOURCE.test(f.getText(sf)) || expr.arguments.some((a) => fromSource(a, depth + 1));
+      }
+      return false;
+    }
+    return false;
+  };
+  let n = lit;
+  for (;;) {
+    const p = n.parent;
+    if (!p) return false;
+    const join = ts.isBinaryExpression(p) && [ts.SyntaxKind.PlusToken, ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(p.operatorToken.kind);
+    if (join || ts.isTemplateSpan(p) || ts.isConditionalExpression(p) && p.condition !== n ||
+        ts.isTemplateExpression(p) || ts.isParenthesizedExpression(p) || ts.isAsExpression(p)) { n = p; continue; }
+    if ((ts.isNewExpression(p) || ts.isCallExpression(p)) && ts.isIdentifier(p.expression) && p.expression.text === 'RegExp') { n = p; continue; }
+    break;
+  }
+  const p = n.parent;
+  if (ts.isCallExpression(p) && p.arguments.includes(n)) {
+    const callee = p.expression;
+    const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isIdentifier(callee) ? callee.text : '';
+    // A test title and an assertion message are prose about the code, not a search in it; the test runner and the
+    // assert module may be imported under another name (import toets from "node:test").
+    const moduleOf = (id) => {
+      const f = (decls.get(id) || [])[0];
+      if (!f) return '';
+      const spec = ts.isImportSpecifier(f) ? f.parent.parent.parent.moduleSpecifier : ts.isImportClause(f) ? f.parent.moduleSpecifier :
+        ts.isNamespaceImport(f) ? f.parent.parent.moduleSpecifier : null;
+      if (spec) return spec.getText(sf).slice(1, -1);
+      // const { default: toets } = await import("node:test")
+      let v = f;
+      while (v && !ts.isVariableDeclaration(v)) v = v.parent;
+      const m = v && v.initializer && /\bimport\(\s*["']([^"']+)["']\s*\)/.exec(v.initializer.getText(sf));
+      return m ? m[1] : '';
+    };
+    const head = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) ? callee.expression.text : '';
+    if (['test', 'it', 'describe', 'suite'].includes(name) || /^(node:)?test$/.test(moduleOf(head))) return false;
+    const onAssert = head === 'assert' || /^(node:)?assert(\/strict)?$/.test(moduleOf(head));
+    if ((name === 'match' || name === 'doesNotMatch') && p.arguments.length >= 2 && p.arguments[1] === n) return fromSource(p.arguments[0]);
+    if (onAssert) return false;
+    if (SEARCH_METHODS.has(name) && ts.isPropertyAccessExpression(callee)) return fromSource(callee.expression);
+    if (EQUALITY.test(name)) return false;
+    return true;
+  }
+  if (ts.isPropertyAccessExpression(p) && p.expression === n && (p.name.text === 'test' || p.name.text === 'exec') && ts.isCallExpression(p.parent)) {
+    return fromSource(p.parent.arguments[0]);
+  }
+  return ts.isArrayLiteralExpression(p) || ts.isVariableDeclaration(p) || ts.isPropertyAssignment(p) || ts.isReturnStatement(p);
+}
+
 function languageService(ts, project) {
   const texts = new Map();
   const read = (f) => {
@@ -218,10 +463,19 @@ function languageService(ts, project) {
 
 // countDiagnostics counts what "tsc --noEmit -p <tsconfig>" would report, through the API and not a child process.
 export function countDiagnostics(ts, project) {
+  return diagnostics(ts, project).length;
+}
+
+// diagnostics lists the problems as "file:line message"; a problem in an included JavaScript file is not a type
+// error of the project and is left out.
+export function diagnostics(ts, project) {
   const program = ts.createProgram({ rootNames: project.files, options: project.options, projectReferences: project.refs });
-  return program.getConfigFileParsingDiagnostics().length + program.getOptionsDiagnostics().length +
-    program.getGlobalDiagnostics().length + program.getSyntacticDiagnostics().length +
-    program.getSemanticDiagnostics().length + project.parseErrors.length;
+  const all = [...program.getConfigFileParsingDiagnostics(), ...program.getOptionsDiagnostics(), ...program.getGlobalDiagnostics(),
+    ...program.getSyntacticDiagnostics(), ...program.getSemanticDiagnostics(), ...project.parseErrors];
+  return all.filter((d) => !d.file || !JS_EXT.test(d.file.fileName)).map((d) => {
+    const where = d.file ? `${d.file.fileName}:${d.file.getLineAndCharacterOfPosition(d.start || 0).line + 1} ` : '';
+    return where + ts.flattenDiagnosticMessageText(d.messageText, ' ');
+  });
 }
 
 // ---- writing, with copies kept in the same layout as limator undo ----
@@ -268,9 +522,11 @@ export function applyAndCheck(ts, project, root, changes, before, log = console.
     record.files.push({ rel, after: sumOf(after) });
   }
   fs.writeFileSync(path.join(dir, 'undo.json'), JSON.stringify(record, null, 2));
-  const after = countDiagnostics(ts, project);
+  const found = diagnostics(ts, project);
+  const after = found.length;
   log(`rename: type check found ${before} problems before and ${after} after`);
   if (after <= before) return { code: 0, before, after, undo: dir };
+  for (const d of found.slice(0, 30)) log('  ' + d.slice(0, 300));
   for (const rel of rels) writeAtomic(path.join(abs, ...rel.split('/')), changes.get(rel).before);
   fs.renameSync(path.join(dir, 'undo.json'), path.join(dir, 'undone.json'));
   log(`rename: more problems after the rename, so all ${rels.length} files are restored`);
@@ -312,12 +568,15 @@ export function analyze(ts, project, root, opts) {
   };
   const files = program.getSourceFiles().filter((sf) => inScope(sf.fileName));
   const posKey = (sf, pos) => `${relOf(sf.fileName)}:${byteLen(sf.text.slice(0, pos))}`;
-  const lineOf = (sf, pos) => `${relOf(sf.fileName)}:${sf.getLineAndCharacterOfPosition(pos).line + 1}`;
+  const lineOf = (sf, pos) => `${relOf(sf.fileName) ?? path.relative(absRoot, sf.fileName).split(path.sep).join('/')}:${sf.getLineAndCharacterOfPosition(pos).line + 1}`;
 
   // Every string literal, and each part of a dotted one ("card.title" as a translation key), keeps a property or a
   // top-level name with exactly that text: such a literal may look the name up (t("..."), obj[key], a registry).
+  // Literals in test files are not counted here: what they name as code is handled by the test text rules below.
+  const testGlobs = opts.tests.map(globRegExp);
   const texts = new Set();
   for (const sf of files) {
+    if (testGlobs.some((re) => re.test(relOf(sf.fileName)))) continue;
     const walk = (n) => {
       if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) {
         texts.add(n.text);
@@ -536,6 +795,7 @@ export function analyze(ts, project, root, opts) {
   const planned = new Map();
   const plannedMembers = new Map();
   const seen = new Set();
+  const declNames = new Set();
   const accepted = new Map();
   const dropped = new Map();
   const renameOpts = { providePrefixAndSuffixTextForRename: true, useAliasesForRenames: false };
@@ -544,12 +804,14 @@ export function analyze(ts, project, root, opts) {
     const nameNode = node.name;
     const name = nameNode.text;
     if (name === 'this' || name === 'constructor') return;
+    declNames.add(name);
     const sym = checker.getSymbolAtLocation(nameNode);
     if (!sym || seen.has(sym)) return;
     seen.add(sym);
     const start = nameNode.getStart(sf);
     const key = posKey(sf, start);
-    const keep = (target, reason) => plan.push({ key, old: name, next: target, state: 'kept', reason });
+    const cat = isProperty(node) ? 'prop' : isTopLevel(node) ? 'top' : 'local';
+    const keep = (target, reason) => plan.push({ key, old: name, next: target, state: 'kept', reason, cat });
     if (opts.skip.has(name)) return keep('', 'on the skip list');
     const [next, why] = translateIdent(name, opts.words, opts.known);
     if (!next) {
@@ -680,7 +942,7 @@ export function analyze(ts, project, root, opts) {
       edits.get(loc.fileName).push({ start: loc.textSpan.start, length: loc.textSpan.length, text: replacements[i], key });
     });
     accepted.set(key, { row: plan.length, locs });
-    plan.push({ key, old: name, next, state: 'renamed', reason: '', uses: locs.length });
+    plan.push({ key, old: name, next, state: 'renamed', reason: '', uses: locs.length, cat });
   };
 
   for (const sf of files) {
@@ -691,19 +953,179 @@ export function analyze(ts, project, root, opts) {
     };
     walk(sf);
   }
-  for (const [k, by] of dropped) {
+  const dropRow = (k, reason) => {
     const a = accepted.get(k);
-    if (!a) continue;
-    Object.assign(plan[a.row], { state: 'kept', reason: 'shares a position with the rename of ' + by });
+    if (!a || plan[a.row].state !== 'renamed') return;
+    Object.assign(plan[a.row], { state: 'kept', reason });
     for (const loc of a.locs) {
       edits.set(loc.fileName, (edits.get(loc.fileName) || []).filter((e) => e.key !== k));
       if (edits.get(loc.fileName).length === 0) edits.delete(loc.fileName);
     }
+  };
+  for (const [k, by] of dropped) dropRow(k, 'shares a position with the rename of ' + by);
+
+  // Tests that read source files look for code fragments in literals ("zetMelding(", /\.titel/), and scripts in
+  // plain JavaScript reach modules through values of type any (mod.alleWoorden()). Neither is a reference the
+  // language service can see, so such a mention keeps the declaration, or with -testtext rewrite moves along.
+  const textOf = new Map();
+  const mentions = new Map();
+  const searched = new Map();
+  const otherNames = new Map();
+  const noteOther = (n) => {
+    if (!n.name || !ts.isIdentifier(n.name) || !(DECL.has(n.kind) || PROP.has(n.kind))) return;
+    const c = isProperty(n) ? 'prop' : isTopLevel(n) ? 'top' : 'local';
+    if (!otherNames.has(n.name.text)) otherNames.set(n.name.text, new Set());
+    otherNames.get(n.name.text).add(c);
+  };
+  const note = (map, name, where) => {
+    if (!map.has(name)) map.set(name, []);
+    map.get(name).push(where);
+  };
+  for (const rel of matchingFiles(absRoot, opts.tests)) {
+    if (!/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(rel) || /\.d\.[mc]?ts$/i.test(rel)) continue;
+    if (opts.exclude.some((ex) => rel === ex || rel.startsWith(ex + '/'))) continue;
+    const abs = path.resolve(absRoot, ...rel.split('/'));
+    const outside = rel.startsWith('../');
+    let sf = program.getSourceFile(abs);
+    const inProgram = !!sf;
+    if (!sf) {
+      const kind = /\.tsx$/i.test(rel) ? ts.ScriptKind.TSX : /\.jsx$/i.test(rel) ? ts.ScriptKind.JSX : JS_EXT.test(rel) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
+      sf = ts.createSourceFile(abs, fs.readFileSync(abs, 'utf8'), ts.ScriptTarget.Latest, true, kind);
+    }
+    textOf.set(sf.fileName, sf.text);
+    const candidateFile = inProgram && SOURCE_EXT.test(rel);
+    const decls = new Map();
+    const collect = (n) => {
+      if ((ts.isVariableDeclaration(n) || ts.isFunctionDeclaration(n) || ts.isParameter(n) || ts.isImportSpecifier(n) ||
+           ts.isImportClause(n) || ts.isNamespaceImport(n) || ts.isBindingElement(n)) && n.name && ts.isIdentifier(n.name)) {
+        if (!decls.has(n.name.text)) decls.set(n.name.text, []);
+        decls.get(n.name.text).push(n);
+      }
+      ts.forEachChild(n, collect);
+    };
+    collect(sf);
+    const walk = (n) => {
+      let raw = null, value = null;
+      const isRegex = n.kind === ts.SyntaxKind.RegularExpressionLiteral;
+      if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) { raw = sf.text.slice(n.getStart(sf), n.end); value = n.text; }
+      else if (ts.isTemplateHead(n) || ts.isTemplateMiddle(n) || ts.isTemplateTail(n)) { raw = sf.text.slice(n.getStart(sf), n.end); value = n.text; }
+      else if (n.kind === ts.SyntaxKind.RegularExpressionLiteral) {
+        const all = sf.text.slice(n.getStart(sf), n.end);
+        raw = all.slice(0, all.lastIndexOf('/') + 1);
+        value = raw.slice(1, -1);
+      }
+      if (raw !== null) {
+        // Only a literal searched for in source text names code; prose ("totaal: gemiddelde over de antwoorden") is
+        // never rewritten and names no code either.
+        if (!literalSearchesSource(ts, sf, n, decls)) return;
+        const base = n.getStart(sf);
+        for (const m of codeMentions(raw, value, isRegex)) {
+          if (m.prose) continue;
+          note(mentions, m.name, { file: sf.fileName, pos: base + m.start, sf, kind: m.kind, outside });
+          if (!searched.has(m.name)) searched.set(m.name, new Set());
+          searched.get(m.name).add(m.kind);
+        }
+        return;
+      }
+      const untyped = (e) => !inProgram || (checker.getTypeAtLocation(e).flags & ts.TypeFlags.Any) !== 0;
+      if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.name) && !(inProgram && checker.getSymbolAtLocation(n.name))) {
+        note(mentions, n.name.text, { file: sf.fileName, pos: n.name.getStart(sf), sf, kind: 'member', outside });
+      }
+      // const { laatsteWeken } = await laad(...) on a value of type any: the property cannot be followed and the
+      // binding cannot be rewritten as text, so the declaration it names keeps its name.
+      if (ts.isBindingElement(n) && ts.isObjectBindingPattern(n.parent) && n.parent.parent && ts.isVariableDeclaration(n.parent.parent) &&
+          n.parent.parent.initializer && untyped(n.parent.parent.initializer)) {
+        const key = n.propertyName || n.name;
+        if (ts.isIdentifier(key)) note(mentions, key.text, { file: sf.fileName, pos: key.getStart(sf), sf, kind: 'bind', outside });
+      }
+      // A declaration the run does not consider (in a JavaScript file) shares its name with what a test may mean;
+      // so does one in a declaration file of the project, collected below.
+      if (!candidateFile) noteOther(n);
+      ts.forEachChild(n, walk);
+    };
+    walk(sf);
   }
+  for (const sf of program.getSourceFiles()) {
+    const rel = relOf(sf.fileName);
+    if (!(sf.isDeclarationFile || JS_EXT.test(sf.fileName)) || rel === null || rel.split('/').includes('node_modules')) continue;
+    const walk = (n) => {
+      noteOther(n);
+      ts.forEachChild(n, walk);
+    };
+    walk(sf);
+  }
+  // A class name in a stylesheet and a name declared in a script outside the program (public/sw.js) can be what a
+  // test means by the same word: grootte("stapTekst") reads the stylesheet, /u\.origin !== oorsprong/ the worker.
+  for (const rel of sourceFiles(absRoot)) {
+    const abs = path.join(absRoot, ...rel.split('/'));
+    if (/\.css$/i.test(rel)) {
+      for (const m of fs.readFileSync(abs, 'utf8').matchAll(/\.([A-Za-z_][\w-]*)/g)) {
+        if (!otherNames.has(m[1])) otherNames.set(m[1], new Set());
+        for (const c of ['prop', 'top', 'local']) otherNames.get(m[1]).add(c);
+      }
+    } else if (JS_EXT.test(rel) && !program.getSourceFile(abs) && fs.statSync(abs).size < 2_000_000) {
+      const walk = (n) => {
+        noteOther(n);
+        ts.forEachChild(n, walk);
+      };
+      walk(ts.createSourceFile(abs, fs.readFileSync(abs, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS));
+    }
+  }
+  const testEdits = [];
+  // A new name that a test already searches for in source text while the project declares no such name ("fetch("
+  // in a check that forbids direct calls, /skipLabel/ in a check that a step cannot be skipped) would make that
+  // test find what it did not find before; measured on a real tree: haal -> fetch, overslaanLabel -> skipLabel.
+  // A call ("fetch(") counts even when the project has a declaration of that name: the test may mean the global.
+  const at0 = (w) => lineOf(w.sf, w.pos);
+  for (const r of plan) {
+    const kinds = searched.get(r.next);
+    if (r.state === 'renamed' && kinds && (kinds.has('call') || (!declNames.has(r.next) && !otherNames.has(r.next)))) {
+      dropRow(r.key, 'a test searches source text for the new name ' + r.next + ' (' + at0(mentions.get(r.next)[0]) + ')');
+    }
+  }
+  if (mentions.size) {
+    const byName = new Map();
+    for (const r of plan) {
+      if (!byName.has(r.old)) byName.set(r.old, []);
+      byName.get(r.old).push(r);
+    }
+    const at = (w) => lineOf(w.sf, w.pos);
+    for (const [name, rows] of byName) {
+      if (!rows.some((r) => r.state === 'renamed')) continue;
+      const all = mentions.get(name);
+      if (!all) continue;
+      // Only declarations a mention can mean count: ".naam" in a test is a property read, not the local naam.
+      const reach = new Set(all.flatMap((w) => [...MENTION_REACHES[w.kind]]));
+      const meant = rows.filter((r) => reach.has(r.cat));
+      if (!meant.some((r) => r.state === 'renamed')) continue;
+      const code = all.filter((w) => meant.some((r) => MENTION_REACHES[w.kind].has(r.cat)));
+      const others = otherNames.get(name) || new Set();
+      const nexts = new Set(meant.filter((r) => r.state === 'renamed').map((r) => r.next));
+      let why = '';
+      const bound = code.find((w) => w.kind === 'bind');
+      if (!opts.testRewrite) why = 'a test names it as code (' + at(code[0]) + '); -testtext rewrite renames it';
+      else if (bound) why = 'a script destructures it from a value the language service cannot follow (' + at(bound) + ')';
+      else if (code.some((w) => w.outside)) why = 'a file outside the folder names it as code (' + at(code.find((w) => w.outside)) + '); that file is not changed';
+      else if (meant.some((r) => r.state !== 'renamed') || [...others].some((c) => reach.has(c)) || nexts.size > 1) {
+        why = 'a test names it as code and not every declaration of that name gets the same new name (' + at(code[0]) + ')';
+      }
+      if (why) {
+        for (const r of meant) if (r.state === 'renamed') dropRow(r.key, why);
+        continue;
+      }
+      const next = [...nexts][0];
+      for (const w of code) {
+        testEdits.push({ key: `${relOf(w.file)}:${byteLen(w.sf.text.slice(0, w.pos))}`, old: name, next, state: 'test-literal', reason: '' });
+        if (!edits.has(w.file)) edits.set(w.file, []);
+        edits.get(w.file).push({ start: w.pos, length: name.length, text: next, key: 'test:' + name });
+      }
+    }
+  }
+  plan.push(...testEdits);
 
   const changes = new Map();
   for (const [file, list] of edits) {
-    const sf = program.getSourceFile(file);
+    const sf = program.getSourceFile(file) || { text: textOf.get(file) };
     list.sort((a, b) => a.start - b.start);
     for (let i = 1; i < list.length; i++) {
       if (list[i].start < list[i - 1].start + list[i - 1].length) throw new Error(`overlapping edits in ${file} at ${list[i].start}`);
@@ -732,7 +1154,7 @@ export function run(argv, log = console.log, warn = console.error) {
   }
   const opt = {};
   for (let i = 1; i < argv.length; i += 2) opt[argv[i]] = argv[i + 1];
-  const known = new Set(['-words', '-known', '-skip', '-exclude', '-p', '-props', '-n', '-o']);
+  const known = new Set(['-words', '-known', '-skip', '-exclude', '-p', '-props', '-n', '-o', '-include', '-tests', '-testtext']);
   for (const k of Object.keys(opt)) {
     if (!known.has(k)) {
       warn(`ts-rename: unknown option ${k}\n${USAGE}`);
@@ -742,8 +1164,13 @@ export function run(argv, log = console.log, warn = console.error) {
   try {
     if (!opt['-words']) throw new Error('rename needs -words file (word<TAB>translation per line)');
     if (opt['-props'] && !['yes', 'no'].includes(opt['-props'])) throw new Error('-props takes yes or no');
+    if (opt['-testtext'] && !['rewrite', 'keep'].includes(opt['-testtext'])) throw new Error('-testtext takes rewrite or keep');
     const root = path.resolve(argv[0]);
+    const include = splitGlobs(opt['-include']);
     const opts = {
+      include,
+      tests: opt['-tests'] !== undefined ? splitGlobs(opt['-tests']) : [...include, '**/*.test.*'],
+      testRewrite: opt['-testtext'] === 'rewrite',
       words: readWordFile(opt['-words']),
       known: readNameSet(opt['-known']),
       skip: readNameSet(opt['-skip']),
@@ -752,17 +1179,20 @@ export function run(argv, log = console.log, warn = console.error) {
     };
     const dryRun = !!opt['-n'];
     const ts = loadTypeScript(root);
-    const project = loadProject(ts, root, opt['-p']);
+    const project = addIncludes(loadProject(ts, root, opt['-p']), root, include);
     const { plan, changes } = analyze(ts, project, root, opts);
     if (opt['-o']) writePlan(opt['-o'], plan);
     const renamed = plan.filter((r) => r.state === 'renamed').length;
+    const kept = plan.filter((r) => r.state === 'kept').length;
+    const literals = plan.length - renamed - kept;
     let positions = 0;
     for (const c of changes.values()) positions += c.positions;
-    log(`rename: ${renamed} declarations renamed, ${plan.length - renamed} kept with a reason, ${positions} positions in ${changes.size} files`);
+    log(`rename: ${renamed} declarations renamed, ${kept} kept with a reason, ${positions} positions in ${changes.size} files`);
+    if (literals > 0) log(`rename: ${literals} mentions in test literals rewritten (state test-literal in the plan)`);
     const reasons = new Map();
     for (const r of plan) {
       if (r.state !== 'kept') continue;
-      const group = r.reason.replace(/ \(.*\)$/, '').replace(/^(no translation for|upper-case word|the new name|another rename to|would become the reserved name|shares a position with the rename of) .*/, '$1 ...');
+      const group = r.reason.replace(/ \([^)]*\)/g, '').replace(/^(no translation for|upper-case word|the new name|another rename to|would become the reserved name|shares a position with the rename of|a test searches source text for the new name) .*/, '$1 ...');
       reasons.set(group, (reasons.get(group) || 0) + 1);
     }
     for (const [g, n] of [...reasons].sort((a, b) => b[1] - a[1])) log(`  kept ${n}\t${g}`);

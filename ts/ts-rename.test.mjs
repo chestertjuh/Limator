@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { splitIdent, translateIdent, run, loadTypeScript, loadProject, countDiagnostics, applyAndCheck } from './ts-rename.mjs';
+import { splitIdent, translateIdent, codeMentions, run, loadTypeScript, loadProject, countDiagnostics, applyAndCheck } from './ts-rename.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = path.join(here, 'testdata', 'proj');
@@ -111,6 +111,73 @@ test('a name taken from a dynamic import keeps working, and a value merged with 
   assert.match(read(root, 'app/voorstellen.tsx'), /import \{ Proposal \}[\s\S]*<Proposal \/>/);
   assert.match(r.plan, /lib\/voorstel\.ts:\d+\tVoorstel\tProposal\tkept\tan import or export of it also carries another declaration/);
   assert.match(r.out, /type check found 0 problems before and 0 after/);
+});
+
+test('codeMentions finds names written as code and leaves data and prose alone', () => {
+  const names = (raw, value = raw.slice(1, -1), re = false) => codeMentions(raw, value, re).map((m) => (m.prose ? '~' : '') + m.name);
+  assert.deepEqual(names('"zetMelding("'), ['zetMelding']);
+  // A regular expression is a fragment: every name counts except inside a nested string of the source.
+  assert.deepEqual(names('/kies\\("a\\.b", n\\)/', 'kies\\("a\\.b", n\\)', true), ['kies', 'n']);
+  assert.deepEqual(names('/const \\[bestand, zetBestand\\] = useState/', 'const \\[bestand, zetBestand\\] = useState', true),
+    ['const', 'bestand', 'zetBestand', 'useState']);
+  assert.deepEqual(names('"(x.titel)"'), ['x', 'titel']);
+  assert.deepEqual(names('"<KaartKop />"'), ['KaartKop']);
+  assert.deepEqual(names('"</KaartKop>"'), ['KaartKop']);
+  assert.deepEqual(names('"{ opslaan: true }"'), ['opslaan', 'true']);
+  assert.deepEqual(names('"KaartKop"'), ['KaartKop']);
+  assert.deepEqual(names('"export function msspDoel"'), ['export', 'function', 'msspDoel']);
+  // Counter-proofs: a single lower-case word is data, so is a path or a dotted key, a "word:" in a sentence is prose,
+  // a sentence with parentheses is not code, and a nested string of the source is text.
+  assert.deepEqual(names('"kaart"'), []);
+  assert.deepEqual(names('"Schakelknop"'), ['Schakelknop']);
+  assert.deepEqual(names('"../lib/kaart.ts"'), []);
+  assert.deepEqual(names('"vloot.kol.titel"'), []);
+  assert.deepEqual(names('"Probeer: opnieuw"'), ['~Probeer']);
+  assert.deepEqual(names('"Klaar (voor nu)"'), []);
+  assert.deepEqual(names('\'t("vloot.kol")\''), ['t']);
+});
+
+test('-include moves references in JavaScript along; -testtext rewrite follows names that checks write as code', { skip: noTS }, () => {
+  const root = copy();
+  const r = rename(root, '-include', 'regels/**/*.mjs', '-tests', 'checks/**;regels/**', '-testtext', 'rewrite');
+  assert.equal(r.code, 0, r.out);
+  const rule = read(root, 'regels/regel.mjs');
+  assert.match(rule, /import \{ result \} from "\.\.\/lib\/reken"/);
+  assert.match(rule, /export const r = result\(\)/);
+  // A read through any is not a reference; with -testtext rewrite it follows like a literal.
+  assert.match(rule, /mod\.saveCustomer/);
+  const check = read(root, 'checks/kaart-check.mjs');
+  assert.match(check, /\/export function Card\\\(\/\.test\(bron\)/);
+  assert.match(check, /"<Card titel"/);
+  assert.match(check, /"CardProperties"/);
+  // A single lower-case word is data and stays, while the local it equals is renamed.
+  assert.match(check, /"totaal"/);
+  assert.match(read(root, 'components/Kaart.tsx'), /const total = /);
+  // "reken(" can mean the function or the property reken of Acties, which stays: the function keeps its name too.
+  assert.match(check, /`const v = reken\(2\)`/);
+  assert.match(read(root, 'lib/reken.ts'), /export function reken\(/);
+  assert.match(r.plan, /lib\/reken\.ts:\d+\treken\tcalculate\tkept\ta test names it as code and not every declaration/);
+  // Prose is never touched and does not hold a declaration back.
+  assert.match(check, /"reken: opnieuw"/);
+  assert.match(check, /"uitkomst: klaar voor vandaag"/);
+  // Counter-proof: a title, a message and an expected value name the same declaration but are not code searched
+  // in source; rewriting them broke tests whose program output keeps its words.
+  assert.match(check, /toets\("KaartEigenschappen in de titel"/);
+  assert.match(check, /"KaartEigenschappen\(", "KaartEigenschappen in de melding"/);
+  assert.match(r.plan, /checks\/kaart-check\.mjs:\d+\tKaart\tCard\ttest-literal\t\n/);
+  assert.match(r.out, /type check found 0 problems before and 0 after/);
+});
+
+test('without -testtext a name that a check writes as code keeps its declaration; without -include JavaScript stays behind', { skip: noTS }, () => {
+  const root = copy();
+  const r = rename(root, '-tests', 'checks/**');
+  assert.equal(r.code, 0, r.out);
+  assert.match(read(root, 'components/Kaart.tsx'), /export function Kaart\(/);
+  assert.match(read(root, 'checks/kaart-check.mjs'), /\/export function Kaart\\\(\//);
+  assert.match(r.plan, /\tKaart\tCard\tkept\ta test names it as code \(checks\/kaart-check\.mjs:8\); -testtext rewrite renames it/);
+  // The JavaScript rule is outside the program here, so its import is not followed (what -include is for).
+  assert.match(read(root, 'lib/reken.ts'), /export function result\(\)/);
+  assert.match(read(root, 'regels/regel.mjs'), /import \{ uitkomst \}/);
 });
 
 test('-props yes renames an interface member and its JSX attribute, but never a JSON-bound property', { skip: noTS }, () => {
