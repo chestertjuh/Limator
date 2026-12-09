@@ -16,9 +16,17 @@ import (
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   limator-rename <dir> -words words.tsv [-known words.txt] [-skip names.txt] [-exclude dir;dir]
-                 [-builds goos[:tag+tag];...] [-guard all] [-wiretag yes|anon] [-testtext rewrite] [-n yes] [-o plan.tsv]
+                 [-builds goos[:tag+tag];...] [-guard all|precise|mention] [-rules rules.tsv]
+                 [-wiretag yes|anon] [-testtext rewrite] [-fallback alt;prefix:w;suffix:w] [-rounds 3] [-n yes] [-o plan.tsv]
 
 words.tsv holds "word<TAB>translation" per line; a key may be two or three words, and "=name" replaces a whole identifier.
+A translation may list further choices, "word<TAB>first|second": when the first collides with a name already there,
+the next round tries the next choice, then each -fallback prefix or suffix, for at most -rounds rounds.
+-guard mention judges every mention of a name as text on its own: rewritten (a source-reading test in a package that
+imports the declaration names it as code), ignored (data, struct tags, log and user text, a package that does not
+import it) or keeping the declaration (reflection, templates, the exact wire name of a field, anything in doubt).
+-rules changes what each rule does ("rule<TAB>rewrite|ignore|block", or logcalls/readers/readernames<TAB>regexp); the
+judgement of every mention is written to <plan>.mentions.tsv.
 -known lists words that must be translated: a name with such a word and no translation keeps its name.
 -guard all keeps every exported name that appears as text anywhere; by default a field or method is kept only
 when a template action or FieldByName/MethodByName names it.

@@ -75,6 +75,10 @@ func (s *renameState) analyze(fset *token.FileSet, cp *checkedPackage, guard map
 			return
 		}
 		s.old[key] = o.Name()
+		if s.opts.Mention {
+			s.declPkg[key] = strings.TrimSuffix(o.Pkg().Path(), "_test")
+			s.declKind[key] = declKindOf(o)
+		}
 		if s.opts.Only != nil && !s.opts.Only[key[:strings.LastIndex(key, ":")]+"\t"+o.Name()] {
 			return
 		}
@@ -82,11 +86,23 @@ func (s *renameState) analyze(fset *token.FileSet, cp *checkedPackage, guard map
 			s.drop(key, "on the skip list")
 			return
 		}
-		next, why := translateIdent(o.Name(), s.opts.Words, s.opts.Known)
-		if next == "" {
+		choices, why := s.opts.nameChoices(o.Name())
+		if len(choices) == 0 {
 			if why != "" {
 				s.drop(key, why)
 			}
+			return
+		}
+		i := s.opts.Choice[key]
+		if i >= len(choices) {
+			i = len(choices) - 1
+		}
+		next := choices[i]
+		s.choiceCount[key] = len(choices)
+		if s.opts.Mention {
+			// The mentions are judged after every build is checked (classifyMentions), when it is known which
+			// packages import the declaration.
+			s.target[key] = next
 			return
 		}
 		kind := guard[o.Name()]
@@ -155,6 +171,9 @@ func (s *renameState) analyze(fset *token.FileSet, cp *checkedPackage, guard map
 		}
 	}
 	s.linkConversions(cp, keyOfObj)
+	if s.opts.Mention {
+		s.noteTyped(fset, cp, keyOfObj)
+	}
 }
 
 // linkConversions ties the fields of two struct types converted into each other, since a conversion needs the same field names on both sides.

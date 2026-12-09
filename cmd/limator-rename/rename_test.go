@@ -254,6 +254,7 @@ func runModule(t *testing.T, files map[string]string, wordList string, extra map
 	cacheHome = func() (string, error) { return home, nil }
 	t.Cleanup(func() { cacheHome = os.UserCacheDir })
 	plan := filepath.Join(t.TempDir(), "plan.tsv")
+	lastPlanFile = plan
 	opt := map[string]string{"-words": words, "-o": plan}
 	for k, v := range extra {
 		opt[k] = v
@@ -269,6 +270,9 @@ func runModule(t *testing.T, files map[string]string, wordList string, extra map
 	u, _ := os.ReadFile(strings.TrimSuffix(plan, ".tsv") + ".untagged.tsv")
 	return spaces.ReplaceAllString(string(src), "$1 "), string(p), string(u), dir
 }
+
+// lastPlanFile is the plan of the latest runModule, for the files written next to it.
+var lastPlanFile string
 
 func goIn(t *testing.T, dir string, args ...string) {
 	t.Helper()

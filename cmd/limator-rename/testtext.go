@@ -31,6 +31,10 @@ type codeMention struct {
 	name  string
 	start int
 	prose bool
+	shape uint8
+	// extra: a form only -guard mention looks at ("func Name" without a bracket, "Name\(" in a regular
+	// expression); the older rules skip it, so their results stay as they were.
+	extra bool
 }
 
 func isIdentByte(c byte) bool {
@@ -48,7 +52,7 @@ func codeMentions(v string) []codeMention {
 		// a real module, so it keeps the declaration. A lower-case name in a test literal is almost always a
 		// function that a source-reading test lists ("requireScope"); that one is rewritten.
 		first := v[0]
-		return []codeMention{{v, 0, first >= 'A' && first <= 'Z'}}
+		return []codeMention{{v, 0, first >= 'A' && first <= 'Z', shapeWhole, false}}
 	}
 	prose := !strings.ContainsAny(v, "{(.") && !strings.Contains(v, "\n\t") && !strings.Contains(v, "\n ")
 	var out []codeMention
@@ -65,13 +69,28 @@ func codeMentions(v string) []codeMention {
 		if !identLike.MatchString(name) {
 			continue
 		}
+		decl := strings.HasSuffix(v[:s], "func ") || strings.HasSuffix(v[:s], "type ")
 		switch {
 		case s > 0 && v[s-1] == '.':
-			out = append(out, codeMention{name, s, false})
+			out = append(out, codeMention{name, s, false, shapeDot, false})
 		case i < len(v) && v[i] == '(':
-			out = append(out, codeMention{name, s, false})
+			shape := shapeCall
+			if decl {
+				shape = shapeDecl
+			}
+			out = append(out, codeMention{name, s, false, shape, false})
 		case i < len(v) && v[i] == ':' && (i+1 == len(v) || v[i+1] == ' ' || v[i+1] == '\t'):
-			out = append(out, codeMention{name, s, prose && !codeFollows(v[i+1:])})
+			p := prose && !codeFollows(v[i+1:])
+			shape := shapeColon
+			if p {
+				shape = shapeProse
+			}
+			out = append(out, codeMention{name, s, p, shape, false})
+		case i+1 < len(v) && v[i] == '\\' && v[i+1] == '(':
+			out = append(out, codeMention{name, s, false, shapeCall, true})
+		case decl && (i == len(v) || v[i] == '[' || (strings.HasSuffix(v[:s], "type ") && v[i] == ' ')):
+			// "func Name" at the end, "func Name[T", "type Name struct"; not "func x := 1".
+			out = append(out, codeMention{name, s, false, shapeDecl, true})
 		}
 	}
 	return out
@@ -148,6 +167,9 @@ func (t *testText) note(file string, litOffset int, raw, value string, guard map
 	}
 	v, off, ok := valueOffsets(raw)
 	for _, m := range ms {
+		if m.extra {
+			continue
+		}
 		guard[m.name] |= mentionTestCode
 		if m.prose || !ok || v != value || m.start >= len(off) {
 			t.unsafe[m.name] = true

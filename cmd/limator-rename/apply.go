@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -76,6 +77,13 @@ func (s *renameState) resolve() map[string]string {
 				}
 			}
 			if len(liveKeys) > 1 {
+				first := ""
+				for k := range liveKeys {
+					if first == "" || k < first {
+						first = k
+					}
+				}
+				s.slotKeep[first] = true
 				dropAll(liveKeys, "two declarations would get the same name ("+slot[strings.LastIndex(slot, "|")+1:]+")")
 			}
 		}
@@ -164,38 +172,28 @@ func applyEdits(src []byte, list []renameEdit) ([]byte, error) {
 
 // textGuard lists names that occur as text, with how they occur: a whole string literal in Go code, a field in a
 // template action (a template file or a Go literal with {{ }}), or a literal handed to FieldByName or MethodByName.
-// It also returns, per name, where tests name it as code inside a string literal, for -testtext rewrite.
-func textGuard(root string, exclude []string) (map[string]uint8, *testText, error) {
+// It also returns, per name, where tests name it as code inside a string literal, for -testtext rewrite, and, with
+// rules (-guard mention), every mention on its own with where it stands.
+func textGuard(root string, exclude []string, rules *mentionRules) (map[string]uint8, *testText, map[string][]*textMention, error) {
 	guard := map[string]uint8{}
 	tests := newTestText()
-	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
+	mentions := map[string][]*textMention{}
+	var readers map[string]*dirSource
+	if rules != nil {
+		var err error
+		if readers, err = findSourceReaders(root, exclude, rules); err != nil {
+			return nil, nil, nil, err
 		}
-		rel, _ := filepath.Rel(root, p)
-		rel = filepath.ToSlash(rel)
-		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "vendor" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		for _, ex := range exclude {
-			if rel == ex || strings.HasPrefix(rel, ex+"/") {
-				return nil
-			}
-		}
-		ext := filepath.Ext(p)
-		if ext != ".go" && ext != ".tmpl" && ext != ".gohtml" {
-			return nil
-		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		if ext != ".go" {
+	}
+	add := func(m *textMention) { mentions[m.name] = append(mentions[m.name], m) }
+	err := walkSources(root, exclude, func(rel, p string, data []byte) error {
+		dir := path.Dir(rel)
+		if filepath.Ext(p) != ".go" {
 			for _, name := range templateNames(string(data)) {
 				guard[name] |= mentionTemplate
+				if rules != nil {
+					add(&textMention{name: name, file: rel, dir: dir, offset: -1, shape: shapeTemplate})
+				}
 			}
 			return nil
 		}
@@ -206,7 +204,14 @@ func textGuard(root string, exclude []string) (map[string]uint8, *testText, erro
 		}
 		skip := map[*ast.BasicLit]bool{}
 		testFile := strings.HasSuffix(p, "_test.go")
-		ast.Inspect(f, func(n ast.Node) bool {
+		ds := readers[dir]
+		var stack []ast.Node
+		inSource := false
+		visit := func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return true
+			}
 			switch x := n.(type) {
 			case *ast.Field:
 				if x.Tag != nil {
@@ -230,24 +235,51 @@ func textGuard(root string, exclude []string) (map[string]uint8, *testText, erro
 					if err != nil {
 						break
 					}
+					litOff := fset.Position(x.Pos()).Offset
 					// In a test file a whole-literal name counts as a test naming it as code and nothing else, so a
 					// declaration whose only mentions are in tests can be told apart for -testtext rewrite.
 					if identLike.MatchString(v) && !testFile {
 						guard[v] |= mentionText
 					}
 					if testFile {
-						tests.note(rel, fset.Position(x.Pos()).Offset, x.Value, v, guard)
+						tests.note(rel, litOff, x.Value, v, guard)
 					}
 					for _, name := range templateNames(v) {
 						guard[name] |= mentionTemplate
 					}
+					if rules != nil {
+						ctx, callee, logArg, typeCmp := litContext(stack, x, rules.logCall)
+						base := textMention{file: rel, dir: dir, lit: litOff, test: testFile, ctx: ctx, callee: callee,
+							logArg: logArg, typeCmp: typeCmp, source: testFile && inSource}
+						noteLiteral(add, base, x.Value, v)
+					}
 				}
 			}
+			stack = append(stack, n)
 			return true
-		})
+		}
+		for _, d := range f.Decls {
+			inSource = false
+			if testFile && ds != nil {
+				switch d := d.(type) {
+				case *ast.FuncDecl:
+					inSource = ds.funcs[d.Name.Name]
+				case *ast.GenDecl:
+					for _, sp := range d.Specs {
+						if vs, ok := sp.(*ast.ValueSpec); ok {
+							for _, id := range vs.Names {
+								inSource = inSource || ds.idents[id.Name]
+							}
+						}
+					}
+				}
+			}
+			stack = stack[:0]
+			ast.Inspect(d, visit)
+		}
 		return nil
 	})
-	return guard, tests, err
+	return guard, tests, mentions, err
 }
 
 // templateNames returns the exported names reached with a dot inside template actions: .Name, $.Name, .X.Name.
@@ -294,6 +326,9 @@ func (s *renameState) runBuild(b renameBuild, guard map[string]uint8) error {
 		return err
 	}
 	c := newBuildChecker(pkgs, b, s.opts.Root)
+	if s.opts.Mention {
+		s.noteImports(c)
+	}
 	var mains []string
 	for path := range c.listed {
 		if c.isMain(path) && !c.listed[path].DepOnly {
@@ -380,9 +415,29 @@ func renameCommand(root string, opt map[string]string) error {
 	case "", "precise":
 	case "all":
 		opts.GuardAll = true
+	case "mention":
+		opts.Mention = true
 	default:
-		return errors.New("-guard takes all or precise")
+		return errors.New("-guard takes all, precise or mention")
 	}
+	if opt["-rules"] != "" && !opts.Mention {
+		return errors.New("-rules needs -guard mention")
+	}
+	if opts.Mention {
+		if opts.Rules, err = newMentionRules(opt["-rules"]); err != nil {
+			return err
+		}
+	}
+	if opts.Affixes, err = parseFallback(opt["-fallback"]); err != nil {
+		return err
+	}
+	opts.Rounds = 3
+	if r := opt["-rounds"]; r != "" {
+		if opts.Rounds, err = strconv.Atoi(r); err != nil || opts.Rounds < 1 {
+			return errors.New("-rounds takes a number of 1 or more")
+		}
+	}
+	opts.Choice = map[string]int{}
 	switch opt["-wiretag"] {
 	case "", "no":
 	case "yes":
@@ -403,7 +458,7 @@ func renameCommand(root string, opt map[string]string) error {
 	if len(opts.Patterns) == 0 {
 		opts.Patterns = []string{"./..."}
 	}
-	if opts.Words, err = readWordFile(opt["-words"]); err != nil {
+	if opts.Words, opts.Alt, err = readWordFileAlt(opt["-words"]); err != nil {
 		return err
 	}
 	if opts.Known, err = readNameSet(opt["-known"]); err != nil {
@@ -422,21 +477,44 @@ func renameCommand(root string, opt map[string]string) error {
 			opts.Exclude = append(opts.Exclude, ex)
 		}
 	}
-	guard, tests, err := textGuard(opts.Root, opts.Exclude)
+	guard, tests, mentions, err := textGuard(opts.Root, opts.Exclude, opts.Rules)
 	if err != nil {
 		return err
 	}
-	s := newRenameState(opts)
-	s.tests = tests
-	for _, b := range opts.Builds {
-		if err := s.runBuild(b, guard); err != nil {
-			return err
+	var s *renameState
+	var final map[string]string
+	for round := 1; ; round++ {
+		s = newRenameState(opts)
+		s.tests = tests
+		s.mentions = mentions
+		for _, b := range opts.Builds {
+			if err := s.runBuild(b, guard); err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "build %s %s: %d candidates so far\n", b.GOOS, b.Tags, len(s.target))
 		}
-		fmt.Fprintf(os.Stderr, "build %s %s: %d candidates so far\n", b.GOOS, b.Tags, len(s.target))
+		if opts.Mention {
+			final = s.resolveMentions()
+		} else {
+			final = s.resolveWithTests()
+		}
+		if round >= opts.Rounds {
+			break
+		}
+		moved := s.nextChoices()
+		if moved == 0 {
+			break
+		}
+		fmt.Fprintf(os.Stderr, "round %d: %d renamed; %d declarations move to their next name after a collision\n", round, len(final), moved)
 	}
-	final := s.resolveWithTests()
 	if err := s.writePlan(final); err != nil {
 		return err
+	}
+	mentionFile := ""
+	if opts.Mention {
+		if mentionFile, err = s.writeMentions(final); err != nil {
+			return err
+		}
 	}
 	edits, err := s.edits(final)
 	if err != nil {
@@ -476,6 +554,12 @@ func renameCommand(root string, opt map[string]string) error {
 			names[t.old] = true
 		}
 		fmt.Printf("rename: %d mentions in test literals rewritten for %d names (state test-literal in the plan)\n", len(s.testEdits), len(names))
+	}
+	if opts.Mention {
+		s.printMentionSummary(final, mentionFile)
+	}
+	if fb := s.fallbackCount(final); fb > 0 {
+		fmt.Printf("rename: %d declarations renamed to a fallback name after a collision (reason fallback in the plan)\n", fb)
 	}
 	if opts.WireTag {
 		n, file, err := s.writeUntagged(final)
@@ -533,6 +617,11 @@ func (s *renameState) writePlan(final map[string]string) error {
 			if kept == "" {
 				continue
 			}
+			if n := s.choiceCount[k]; n > 1 && isCollision(kept) && s.opts.Choice[k] == n-1 {
+				kept += fmt.Sprintf("; collides with every one of its %d names", n)
+			}
+		} else if i := s.opts.Choice[k]; i > 0 {
+			kept = fmt.Sprintf("fallback %d of %d after a collision", i+1, s.choiceCount[k])
 		}
 		fmt.Fprintf(&b, "%s\t%s\t%s\t%s\t%s\n", k, s.old[k], next, state, kept)
 	}

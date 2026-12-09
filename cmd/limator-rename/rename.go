@@ -35,6 +35,17 @@ type renameOptions struct {
 	WireTag     bool
 	WireAnon    bool
 	TestRewrite bool
+	// Mention: -guard mention, every text mention of a name is judged on its own by Rules.
+	Mention bool
+	Rules   *mentionRules
+	// Alt holds the further translations of a word ("woord<TAB>first|second"); Affixes the -fallback
+	// prefix and suffix strategies. Both are tried, in that order, when the first name collides.
+	Alt     map[string][]string
+	Affixes []affix
+	Rounds  int
+	// Choice is, per declaration, which of its names the current round uses; it survives the rounds.
+	Choice   map[string]int
+	variants map[string][]string
 }
 
 type listedPackage struct {
@@ -82,6 +93,22 @@ type renameState struct {
 	testNamed map[string]bool
 	testEdits []testEdit
 	warnings  []string
+
+	// For -guard mention: the mentions by name, and what the type check tells about declarations and literals.
+	mentions    map[string][]*textMention
+	declPkg     map[string]string
+	declKind    map[string]uint8
+	fieldWire   map[string]string
+	litCallee   map[string]byte
+	dirPkg      map[string]string
+	dirUses     map[string]map[string]bool
+	mentionKeys map[*textMention][]string
+	verdicts    []mentionVerdict
+	blockRule   map[string]string
+	rewritten   map[*textMention]string
+	// slotKeep marks, of declarations that would get the same name, the one that keeps it for the next round.
+	slotKeep    map[string]bool
+	choiceCount map[string]int
 }
 
 func newRenameState(opts *renameOptions) *renameState {
@@ -102,6 +129,17 @@ func newRenameState(opts *renameOptions) *renameState {
 		sources:   map[string][]byte{},
 		tests:     newTestText(),
 		testNamed: map[string]bool{},
+
+		declPkg:     map[string]string{},
+		declKind:    map[string]uint8{},
+		fieldWire:   map[string]string{},
+		litCallee:   map[string]byte{},
+		dirPkg:      map[string]string{},
+		dirUses:     map[string]map[string]bool{},
+		blockRule:   map[string]string{},
+		rewritten:   map[*textMention]string{},
+		slotKeep:    map[string]bool{},
+		choiceCount: map[string]int{},
 	}
 }
 
@@ -113,11 +151,19 @@ func addTo(m map[string]map[string]bool, k, v string) {
 }
 
 func readWordFile(path string) (map[string]string, error) {
+	out, _, err := readWordFileAlt(path)
+	return out, err
+}
+
+// readWordFileAlt reads the word list; a translation may name further choices after a bar ("first|second"),
+// which are used only when the first choice collides with a name that is already there.
+func readWordFileAlt(path string) (map[string]string, map[string][]string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := map[string]string{}
+	alt := map[string][]string{}
 	for i, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -125,20 +171,31 @@ func readWordFile(path string) (map[string]string, error) {
 		}
 		parts := strings.SplitN(line, "\t", 2)
 		if len(parts) != 2 {
-			return nil, fmt.Errorf("%s:%d: want word<TAB>translation", path, i+1)
+			return nil, nil, fmt.Errorf("%s:%d: want word<TAB>translation", path, i+1)
 		}
-		from, to := strings.ToLower(strings.TrimSpace(parts[0])), strings.ToLower(strings.TrimSpace(parts[1]))
-		if from == "" || to == "" || to == "?" {
-			continue
-		}
-		for _, r := range to {
-			if !(r == ' ' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9') {
-				return nil, fmt.Errorf("%s:%d: translation %q may only hold a-z, 0-9 and spaces", path, i+1, to)
+		from := strings.ToLower(strings.TrimSpace(parts[0]))
+		var choices []string
+		for _, c := range strings.Split(strings.ToLower(parts[1]), "|") {
+			if c = strings.TrimSpace(c); c != "" && c != "?" {
+				choices = append(choices, c)
 			}
 		}
-		out[from] = to
+		if from == "" || len(choices) == 0 {
+			continue
+		}
+		for _, to := range choices {
+			for _, r := range to {
+				if !(r == ' ' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9') {
+					return nil, nil, fmt.Errorf("%s:%d: translation %q may only hold a-z, 0-9 and spaces", path, i+1, to)
+				}
+			}
+		}
+		out[from] = choices[0]
+		if len(choices) > 1 {
+			alt[from] = choices[1:]
+		}
 	}
-	return out, nil
+	return out, alt, nil
 }
 
 func readNameSet(path string) (map[string]bool, error) {
@@ -206,7 +263,13 @@ func splitIdent(name string) []string {
 
 // translateIdent returns the new name, or "" with a reason when the name stays as it is.
 func translateIdent(name string, words map[string]string, known map[string]bool) (string, string) {
-	if whole, ok := words["="+strings.ToLower(name)]; ok {
+	return translateWith(name, func(k string) (string, bool) { t, ok := words[k]; return t, ok }, known)
+}
+
+// translateWith is translateIdent with the word list behind a lookup, so a fallback can swap one word's
+// translation for its next choice without copying the list.
+func translateWith(name string, lookup func(string) (string, bool), known map[string]bool) (string, string) {
+	if whole, ok := lookup("=" + strings.ToLower(name)); ok {
 		parts := strings.Fields(whole)
 		for i := range parts {
 			if i > 0 || token.IsExported(name) {
@@ -224,13 +287,13 @@ func translateIdent(name string, words map[string]string, known map[string]bool)
 	for i := 0; i < len(parts); i++ {
 		p, first := parts[i], i
 		lower := strings.ToLower(p)
-		to, ok := words[lower]
+		to, ok := lookup(lower)
 		for n := 3; n > 1; n-- {
 			if i+n > len(parts) || !isPlainWord(parts[i:i+n]) {
 				continue
 			}
 			phrase := strings.ToLower(strings.Join(parts[i:i+n], " "))
-			if t, hit := words[phrase]; hit {
+			if t, hit := lookup(phrase); hit {
 				to, ok, lower = t, true, strings.ReplaceAll(phrase, " ", "")
 				i += n - 1
 				break
@@ -264,8 +327,12 @@ func translateIdent(name string, words map[string]string, known map[string]bool)
 	if !changed {
 		return "", ""
 	}
-	next := out.String()
-	if next == name {
+	return validNext(name, out.String())
+}
+
+// validNext returns next when it can replace name, or "" with a reason.
+func validNext(name, next string) (string, string) {
+	if next == name || next == "" {
 		return "", ""
 	}
 	if token.IsKeyword(next) || types.Universe.Lookup(next) != nil {
