@@ -233,7 +233,7 @@ func (s *renameState) classify(m *textMention, key string) string {
 		switch m.ctx {
 		case ctxMapKey, ctxFieldValue, ctxCompare:
 			return "data"
-		case ctxCallArg:
+		case ctxCallArg, ctxElement:
 			switch s.calleeKind(m) {
 			case 'e':
 				return "data"
@@ -278,6 +278,9 @@ func (s *renameState) classify(m *textMention, key string) string {
 	switch {
 	case m.shape == shapeProse:
 		return "prose"
+	case codeShape && m.logArg:
+		// t.Errorf("Klanten(A): %v") in a test that reads no source: a message for a person.
+		return "log"
 	case codeShape:
 		return "test-code"
 	case s.isWire(m, key):
@@ -290,7 +293,7 @@ func (s *renameState) classify(m *textMention, key string) string {
 	switch m.ctx {
 	case ctxMapKey, ctxFieldValue, ctxCompare:
 		return "data"
-	case ctxCallArg:
+	case ctxCallArg, ctxElement:
 		switch s.calleeKind(m) {
 		case 'e':
 			return "data"

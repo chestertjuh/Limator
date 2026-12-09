@@ -37,7 +37,7 @@ func mentionFiles(t *testing.T) map[string]string {
 
 const mentionWords = "klant\tcustomer\nnaam\tname|title\nadres\taddress\nstatus\tstate\nkleur\tcolor\nbereken\tcompute\n" +
 	"totaal\ttotal\nklem\tclamp\nveld\tfield\nsleutel\tkey\nkolom\tcolumn\ntoon\tshow\nbewaar\tstore\ntint\tshade\n" +
-	"verf\tpaint\nmeng\tmix\n"
+	"verf\tpaint\nmeng\tmix\nplaats\tcity\nkop\theader\n"
 
 func readIn(t *testing.T, dir, rel string) string {
 	t.Helper()
@@ -69,6 +69,7 @@ func TestRenameGuardMention(t *testing.T) {
 		"\tKleur string `json:\"kleur\"`",   // counter-proof: return "Kleur" is doubt
 		"func computeTotal(a, b int) int { return clamp(a + b) }",
 		"func Compute() int { return computeTotal(1, 2) }",
+		"\tCity string `json:\"plaats\"`", // a header handed to strings.Join and t.Errorf("Plaats(%d) ...") do not keep it
 	)
 	wantIn(t, "test", readIn(t, dir, "kern/kern_test.go"), `"computeTotal(", "func Compute"`, `rows["Naam"]`, `"Naam: verkeerd"`)
 	wantIn(t, "foreign test", readIn(t, dir, "los/los_test.go"), `[]string{"id", "klem"}`)
@@ -103,8 +104,14 @@ func TestRenameGuardMentionCounterProofs(t *testing.T) {
 	}
 	src, plan, _, _ := runModule(t, mentionFiles(t), mentionWords,
 		map[string]string{"-guard": "mention", "-testtext": "rewrite", "-wiretag": "yes", "-rules": rules}, "kern/kern.go")
-	wantIn(t, "source with data blocking", src, "type Customer struct {\n\tNaam string")
+	wantIn(t, "source with data blocking", src, "type Customer struct {\n\tNaam string", "\tPlaats string")
 	wantIn(t, "plan with data blocking", plan, "a text mention keeps it: data")
+	if err := os.WriteFile(rules, []byte("log\tblock\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, plan, _, _ = runModule(t, mentionFiles(t), mentionWords,
+		map[string]string{"-guard": "mention", "-testtext": "rewrite", "-wiretag": "yes", "-rules": rules}, "kern/kern.go")
+	wantIn(t, "plan with log blocking", plan, "\tPlaats\tCity\tkept\ta text mention keeps it: log")
 }
 
 // TestRenameFallback: a collision moves a declaration to the next choice of the word list, or, with -fallback, to

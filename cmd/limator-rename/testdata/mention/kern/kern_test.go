@@ -38,4 +38,7 @@ func TestGegevens(t *testing.T) {
 	if Bereken() != 3 {
 		t.Errorf("Bereken: verkeerd")
 	}
+	if Kop() == "" {
+		t.Errorf("Plaats(%d) ontbreekt in de kop", 1)
+	}
 }

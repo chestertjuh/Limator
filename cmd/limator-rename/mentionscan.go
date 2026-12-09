@@ -218,6 +218,14 @@ func litContext(stack []ast.Node, lit ast.Node, logCall *regexp.Regexp) (ctx uin
 		}
 		return ctxCompare, "", false, typeCmp
 	case *ast.CompositeLit:
+		// An element of a literal handed straight to a call takes that call: w.Write([]string{"Name", ...}) is a
+		// CSV header, t.Errorf(..., []string{"Name"}) text for a person.
+		if i >= 1 {
+			if call, ok := stack[i-1].(*ast.CallExpr); ok && call.Fun != stack[i] {
+				callee = types.ExprString(call.Fun)
+				return ctxElement, callee, logCall.MatchString(callee), false
+			}
+		}
 		return ctxElement, "", false, false
 	case *ast.CallExpr:
 		if p.Fun != child {
@@ -311,7 +319,8 @@ func (s *renameState) noteTyped(fset *token.FileSet, cp *checkedPackage, keyOfOb
 			case *ast.CallExpr:
 				kind := byte('m')
 				if fn := calleeOf(info, x); fn != nil && fn.Pkg() != nil {
-					if fn.Pkg().Path() == "reflect" {
+					// Only these look a name up; reflect.DeepEqual and the rest take values.
+					if n := fn.Name(); fn.Pkg().Path() == "reflect" && (n == "FieldByName" || n == "MethodByName") {
 						kind = 'r'
 					} else if _, _, _, ours := s.keyOf(fset, fn.Pos()); !ours {
 						kind = 'e'
@@ -319,12 +328,23 @@ func (s *renameState) noteTyped(fset *token.FileSet, cp *checkedPackage, keyOfOb
 				} else if tv, ok := info.Types[x.Fun]; ok && tv.IsType() {
 					kind = 'e'
 				}
-				for _, a := range x.Args {
-					if lit, ok := ast.Unparen(a).(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				note := func(e ast.Expr) {
+					if lit, ok := ast.Unparen(e).(*ast.BasicLit); ok && lit.Kind == token.STRING {
 						if _, file, off, ok := s.keyOf(fset, lit.Pos()); ok {
 							k := file + ":" + itoa(off)
 							if prev := s.litCallee[k]; prev == 0 || prev == 'e' {
 								s.litCallee[k] = kind
+							}
+						}
+					}
+				}
+				for _, a := range x.Args {
+					note(a)
+					// The elements of a literal handed straight to the call (see litContext).
+					if cl, ok := ast.Unparen(a).(*ast.CompositeLit); ok {
+						for _, el := range cl.Elts {
+							if _, kv := el.(*ast.KeyValueExpr); !kv {
+								note(el)
 							}
 						}
 					}

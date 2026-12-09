@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 )
 
 type Klant struct {
@@ -11,7 +12,11 @@ type Klant struct {
 	Adres  string
 	Status string `json:"status"`
 	Kleur  string `json:"kleur"`
+	Plaats string `json:"plaats"`
 }
+
+// Kop hands its names straight to an outside call: a header, data.
+func Kop() string { return strings.Join([]string{"Naam", "Plaats"}, ";") }
 
 // Labels has "Naam" as a map key: data, it neither keeps nor follows the field.
 var Labels = map[string]string{"Naam": "naam van de klant"}
