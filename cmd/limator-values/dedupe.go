@@ -87,16 +87,10 @@ func mentionsValue(e ast.Expr, values map[string]bool) bool {
 }
 
 // isListLiteral keeps struct literals out: their positions are fields, so two equal strings are two fields.
+// A literal without its own type is often a table row of an elided struct, so it is kept whole as well.
 func isListLiteral(x *ast.CompositeLit) bool {
 	switch x.Type.(type) {
 	case *ast.ArrayType, *ast.MapType:
-		return true
-	case nil:
-		for _, e := range x.Elts {
-			if lit, ok := e.(*ast.BasicLit); !ok || lit.Kind != token.STRING {
-				return false
-			}
-		}
 		return true
 	}
 	return false

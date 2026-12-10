@@ -192,3 +192,14 @@ func TestDedupeDropsARepeatedComparison(t *testing.T) {
 		t.Errorf("%d cut, got:\n%s", n, out)
 	}
 }
+
+func TestDedupeLeavesElidedTableRowsAlone(t *testing.T) {
+	src := []byte("package p\n\nvar v = []struct{ a, b, c string }{\n\t{\"high\", \"high\", \"high\"},\n}\n\nvar w = []string{\"high\", \"low\", \"high\"}\n")
+	out, n, err := dedupeGo(src, map[string]bool{"high": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || !strings.Contains(string(out), "{\"high\", \"high\", \"high\"}") || strings.Count(string(out), "\"high\"") != 4 {
+		t.Errorf("%d cut, want only the repeat in the plain list:\n%s", n, out)
+	}
+}

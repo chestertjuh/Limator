@@ -20,7 +20,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   limator-values <dir> -map values.tsv [-text glob;glob] [-exclude dir;dir] [-ambiguous word;word] [-window 6]
                  [-companions word;word] [-kinds kind;kind] [-context regexp|@file] [-only glob;glob]
-                 [-keep regexp|@file] [-dedupe yes] [-n yes] [-o plan.tsv]
+                 [-keep regexp|@file] [-dedupe yes|no] [-n yes] [-o plan.tsv]
 
 values.tsv holds "old<TAB>new" per line. A string literal that is exactly old becomes new, the last segment of a
 dotted key ("sev.old", "sev.old.title", "sev.old1") follows from its second segment on, and inside a literal 'old' (SQL), "old" (JSON, struct tags) and \"old\" follow too.
@@ -37,7 +37,7 @@ key changes everywhere once one of its uses qualifies, and the rest is held for 
 -only limits the run to the files matched, for a word that is a value in one module and something else elsewhere.
 -keep leaves every edit whose original text matches, such as a key where the word means something else.
 -dedupe yes also removes repeated keys and table rows in script and JSON files the run leaves unchanged, for
-repeats an earlier run left behind;
+repeats an earlier run left behind; -dedupe no keeps every repeat, so the compiler shows where two old values met;
 with -kinds none it only removes repeats of the mapped values.
 -n yes writes the plan without changing a file.
 Changed files can be taken back with: limator undo <dir>`)
@@ -106,7 +106,7 @@ func run(dir string, opt map[string]string) error {
 			continue
 		}
 		after, changes := applyEdits(r.src, r.edits)
-		if string(after) != string(r.src) || sweep && !strings.HasSuffix(r.rel, ".go") {
+		if (string(after) != string(r.src) || sweep && !strings.HasSuffix(r.rel, ".go")) && opt["-dedupe"] != "no" {
 			var err error
 			if after, changes, err = dedupe(r.rel, after, changes, newValues(m)); err != nil {
 				return err
