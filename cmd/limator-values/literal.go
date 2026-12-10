@@ -48,9 +48,8 @@ func rewriteInner(body string, m map[string]string, mode rewriteMode, quote byte
 			return e, true
 		}
 		if dottedKey.MatchString(body) {
-			cut := strings.LastIndexByte(body, '.')
-			if v, ok := m[body[cut+1:]]; ok {
-				e.text, e.kind, e.words, e.key = body[:cut+1]+v, "key", []string{body[cut+1:]}, body
+			if next, words := renameSegments(body, m); len(words) > 0 {
+				e.text, e.kind, e.words, e.key = next, "key", words, body
 				return e, true
 			}
 		}
@@ -73,6 +72,21 @@ func rewriteInner(body string, m map[string]string, mode rewriteMode, quote byte
 	}
 	e.text, e.kind = out, "inner"
 	return e, out != body
+}
+
+// renameSegments renames every segment of a dotted key after the first, which names the namespace. A segment
+// can carry a digit suffix ("critical1" for a numbered variant), which stays.
+func renameSegments(key string, m map[string]string) (string, []string) {
+	segs := strings.Split(key, ".")
+	var words []string
+	for i := 1; i < len(segs); i++ {
+		base := strings.TrimRight(segs[i], "0123456789")
+		if v, ok := m[base]; ok {
+			segs[i] = v + segs[i][len(base):]
+			words = append(words, base)
+		}
+	}
+	return strings.Join(segs, "."), words
 }
 
 func sortedKeys(m map[string]string) []string {

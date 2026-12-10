@@ -1,4 +1,4 @@
-// main.go is the command line of limator-values, which renames stored enum values across Go, TypeScript and JSON sources.
+// main.go is the command line of limator-values, which renames stored enum values across Go, TypeScript, JSON and Python sources.
 
 package main
 
@@ -19,18 +19,26 @@ import (
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   limator-values <dir> -map values.tsv [-text glob;glob] [-exclude dir;dir] [-ambiguous word;word] [-window 6]
-                 [-companions word;word] [-kinds kind;kind] [-context regexp|@file] [-n yes] [-o plan.tsv]
+                 [-companions word;word] [-kinds kind;kind] [-context regexp|@file] [-only glob;glob]
+                 [-keep regexp|@file] [-dedupe yes] [-n yes] [-o plan.tsv]
 
 values.tsv holds "old<TAB>new" per line. A string literal that is exactly old becomes new, the last segment of a
-dotted key ("sev.old") follows, and inside a literal 'old' (SQL), "old" (JSON, struct tags) and \"old\" follow too.
-In TypeScript a property named old (x.old, { old: 1 }, type { old?: T }) is renamed as well.
+dotted key ("sev.old", "sev.old.title", "sev.old1") follows from its second segment on, and inside a literal 'old' (SQL), "old" (JSON, struct tags) and \"old\" follow too.
+In TypeScript a property named old (x.old, { old: 1 }, type { old?: T }, <Tag old={v} />) is renamed as well,
+and a key the rename made repeat in one object is dropped when its value is the same (else reported as a conflict).
+In Python only string literals change, f-string text included.
 Files matched by -text (translation tables) and every .json file only get their dotted keys renamed, so a
 translated word that happens to equal a value stays as it is. A word listed in -ambiguous also means something
 else (Dutch "laag" is both low and layer): it changes only where another value of the map stands within -window
 lines (or a word from -companions, for values a previous run already changed) or -context matches the code
 before it on its line (the field it is assigned to or compared with), a dotted
 key changes everywhere once one of its uses qualifies, and the rest is held for review.
--kinds keeps only edits of the listed kinds (value, key, inner, property), for a word that is also a field name.
+-kinds keeps only edits of the listed kinds (value, key, inner, property, attribute), for a word that is also a field name.
+-only limits the run to the files matched, for a word that is a value in one module and something else elsewhere.
+-keep leaves every edit whose original text matches, such as a key where the word means something else.
+-dedupe yes also removes repeated keys and table rows in script and JSON files the run leaves unchanged, for
+repeats an earlier run left behind;
+with -kinds none it only removes repeats of the mapped values.
 -n yes writes the plan without changing a file.
 Changed files can be taken back with: limator undo <dir>`)
 	os.Exit(2)
@@ -62,25 +70,27 @@ func run(dir string, opt map[string]string) error {
 	if err != nil {
 		return err
 	}
-	files, err := sourceFiles(root, splitList(opt["-exclude"]))
+	files, err := sourceFiles(root, splitList(opt["-exclude"]), splitList(opt["-only"]))
+	if err != nil {
+		return err
+	}
+	keep, err := optionalRegexp("-keep", opt["-keep"])
 	if err != nil {
 		return err
 	}
 	results := rewriteAll(root, files, m, splitList(opt["-text"]))
 	keepKinds(results, splitList(opt["-kinds"]))
+	dropKept(results, keep)
 	window, err := strconv.Atoi(orDefault(opt["-window"], "6"))
 	if err != nil || window < 0 {
 		return fmt.Errorf("-window %q is not a number of lines", opt["-window"])
 	}
-	var context *regexp.Regexp
-	if pattern, err := fromFileOrText(opt["-context"]); err != nil {
+	context, err := optionalRegexp("-context", opt["-context"])
+	if err != nil {
 		return err
-	} else if pattern != "" {
-		if context, err = regexp.Compile(pattern); err != nil {
-			return fmt.Errorf("-context: %w", err)
-		}
 	}
 	settle(results, m, splitList(opt["-ambiguous"]), splitList(opt["-companions"]), window, context)
+	sweep := opt["-dedupe"] == "yes"
 	var undo *undoSet
 	if opt["-n"] != "yes" {
 		if undo, err = newUndo(root); err != nil {
@@ -92,18 +102,14 @@ func run(dir string, opt map[string]string) error {
 		if r.err != nil {
 			return fmt.Errorf("%s: %w", r.rel, r.err)
 		}
-		if len(r.edits) == 0 {
+		if len(r.edits) == 0 && !sweep {
 			continue
 		}
 		after, changes := applyEdits(r.src, r.edits)
-		if strings.HasSuffix(r.rel, ".go") && string(after) != string(r.src) {
-			deduped, n, err := dedupeGo(after, newValues(m))
-			if err != nil {
-				return fmt.Errorf("%s after the rename: %w", r.rel, err)
-			}
-			if n > 0 {
-				after = deduped
-				changes = append(changes, change{Kind: "dedupe", Before: fmt.Sprintf("%d repeated value(s)", n)})
+		if string(after) != string(r.src) || sweep && !strings.HasSuffix(r.rel, ".go") {
+			var err error
+			if after, changes, err = dedupe(r.rel, after, changes, newValues(m)); err != nil {
+				return err
 			}
 		}
 		for i := range changes {
@@ -122,6 +128,44 @@ func run(dir string, opt map[string]string) error {
 		}
 	}
 	return writePlan(opt["-o"], plan, len(files))
+}
+
+// dedupe removes the repeats a rename leaves: repeated values in Go, repeated keys in script and JSON objects.
+func dedupe(rel string, after []byte, changes []change, values map[string]bool) ([]byte, []change, error) {
+	switch {
+	case strings.HasSuffix(rel, ".go"):
+		deduped, n, err := dedupeGo(after, values)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s after the rename: %w", rel, err)
+		}
+		if n > 0 {
+			after = deduped
+			changes = append(changes, change{Kind: "dedupe", Before: fmt.Sprintf("%d repeated value(s)", n)})
+		}
+	case strings.HasSuffix(rel, ".py"):
+	default:
+		deduped, n, conflicts := dedupeScript(after, values, isJSX(rel))
+		if n > 0 {
+			after = deduped
+			changes = append(changes, change{Kind: "dedupe", Before: fmt.Sprintf("%d repeated key(s)", n)})
+		}
+		for _, line := range conflicts {
+			changes = append(changes, change{Line: line, Kind: "conflict", Before: "repeated key with another value"})
+		}
+	}
+	return after, changes, nil
+}
+
+func optionalRegexp(name, value string) (*regexp.Regexp, error) {
+	pattern, err := fromFileOrText(value)
+	if err != nil || pattern == "" {
+		return nil, err
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return re, nil
 }
 
 // fromFileOrText reads "@file" so a pattern with quotes needs no shell quoting.
@@ -199,9 +243,13 @@ func isWord(s string) bool {
 	return true
 }
 
-var sourceExt = map[string]bool{".go": true, ".ts": true, ".tsx": true, ".mts": true, ".js": true, ".mjs": true, ".jsx": true, ".json": true}
+var sourceExt = map[string]bool{".go": true, ".ts": true, ".tsx": true, ".mts": true, ".js": true, ".mjs": true, ".jsx": true, ".json": true, ".py": true}
 
-func sourceFiles(root string, exclude []string) ([]string, error) {
+func isJSX(rel string) bool {
+	return strings.HasSuffix(rel, ".tsx") || strings.HasSuffix(rel, ".jsx")
+}
+
+func sourceFiles(root string, exclude, only []string) ([]string, error) {
 	var files []string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -211,12 +259,12 @@ func sourceFiles(root string, exclude []string) ([]string, error) {
 		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
 			name := d.Name()
-			if rel != "." && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" || matchAny(rel, exclude)) {
+			if rel != "." && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" || name == "__pycache__" || matchAny(rel, exclude)) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if sourceExt[filepath.Ext(path)] && !matchAny(rel, exclude) && !strings.HasSuffix(rel, ".min.js") {
+		if sourceExt[filepath.Ext(path)] && !matchAny(rel, exclude) && !strings.HasSuffix(rel, ".min.js") && (len(only) == 0 || matchAny(rel, only)) {
 			files = append(files, rel)
 		}
 		return nil
@@ -280,9 +328,14 @@ func rewriteFile(root, rel string, m map[string]string, text []string) fileResul
 		mode = modeKeys
 	}
 	r.src = src
-	if strings.HasSuffix(rel, ".go") {
+	switch {
+	case strings.HasSuffix(rel, ".go"):
 		r.edits, r.err = rewriteGo(src, m, mode)
-	} else {
+	case strings.HasSuffix(rel, ".py"):
+		r.edits = rewritePython(src, m, mode)
+	case isJSX(rel):
+		r.edits = rewriteJSX(src, m, mode)
+	default:
 		r.edits = rewriteScript(src, m, mode)
 	}
 	return r

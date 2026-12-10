@@ -5,17 +5,28 @@ package main
 import "strings"
 
 type lexer struct {
-	src   []byte
-	m     map[string]string
-	mode  rewriteMode
-	edits []edit
-	prev  byte
-	word  string
-	open  []byte
+	src     []byte
+	m       map[string]string
+	mode    rewriteMode
+	edits   []edit
+	prev    byte
+	word    string
+	open    []byte
+	jsx     bool
+	collect bool
+	frames  []*frame
+	objects []*frame
 }
 
 func rewriteScript(src []byte, m map[string]string, mode rewriteMode) []edit {
 	lx := &lexer{src: src, m: m, mode: mode}
+	lx.code(0, false)
+	return lx.edits
+}
+
+// rewriteJSX also renames JSX attributes, which name the same property as the component's props type.
+func rewriteJSX(src []byte, m map[string]string, mode rewriteMode) []edit {
+	lx := &lexer{src: src, m: m, mode: mode, jsx: true}
 	lx.code(0, false)
 	return lx.edits
 }
@@ -40,7 +51,11 @@ func (lx *lexer) code(i int, inBrace bool) int {
 			i += end + 4
 			continue
 		case c == '\'' || c == '"':
+			start := i
 			i = lx.quoted(i, c)
+			if i > start+1 {
+				lx.member(string(lx.src[start+1:i-1]), start, i)
+			}
 			lx.mark('"', "")
 			continue
 		case c == '`':
@@ -51,22 +66,39 @@ func (lx *lexer) code(i int, inBrace bool) int {
 			i = lx.regex(i)
 			lx.mark('"', "")
 			continue
+		case c == '<' && lx.jsx && i+1 < len(lx.src) && isIdentStart(lx.src[i+1]) && lx.regexAllowed():
+			i = lx.tag(i)
+			continue
 		case isIdentStart(c):
 			i = lx.ident(i)
 			continue
 		case c == '{':
 			depth++
 			lx.open = append(lx.open, c)
+			if lx.collect {
+				lx.frames = append(lx.frames, &frame{level: len(lx.open)})
+			}
 		case c == '}':
 			if inBrace && depth == 0 {
 				return i + 1
 			}
+			lx.closeFrame(i)
 			depth--
 			lx.pop()
-		case c == '(' || c == '[':
+		case c == '(':
 			lx.open = append(lx.open, c)
-		case c == ')' || c == ']':
+		case c == '[':
+			lx.open = append(lx.open, c)
+			if lx.collect {
+				lx.frames = append(lx.frames, &frame{level: len(lx.open), array: true, open: i})
+			}
+		case c == ']':
+			lx.closeFrame(i)
 			lx.pop()
+		case c == ')':
+			lx.pop()
+		case c == ',' || c == ';':
+			lx.separator(i)
 		}
 		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
 			lx.mark(c, "")
@@ -84,6 +116,18 @@ func (lx *lexer) pop() {
 
 func (lx *lexer) mark(c byte, word string) {
 	lx.prev, lx.word = c, word
+}
+
+// expr scans an embedded expression up to its closing brace with fresh nesting, so a brace in a template or
+// JSX attribute never closes the object around it.
+func (lx *lexer) expr(i int) int {
+	saved, open, frames := lx.prev, lx.open, lx.frames
+	lx.mark('{', "")
+	lx.open, lx.frames = nil, nil
+	end := lx.code(i, true)
+	lx.mark(saved, "")
+	lx.open, lx.frames = open, frames
+	return end
 }
 
 // regexAllowed tells a regular expression from a division by what stands before the slash.
@@ -152,12 +196,7 @@ func (lx *lexer) template(i int) int {
 			if j+1 < len(lx.src) && lx.src[j+1] == '{' {
 				lx.literal(start, j, '`', false)
 				whole = false
-				saved, open := lx.prev, lx.open
-				lx.mark('{', "")
-				lx.open = nil
-				start = lx.code(j+2, true)
-				lx.mark(saved, "")
-				lx.open = open
+				start = lx.expr(j + 2)
 				j = start - 1
 			}
 		}
@@ -179,28 +218,36 @@ func (lx *lexer) ident(i int) int {
 		j++
 	}
 	word := string(lx.src[i:j])
-	if next, ok := lx.m[word]; ok && lx.mode == modeCode && lx.isProperty(j) {
+	dot := lx.prev == '.' && lx.word == ""
+	if next, ok := lx.m[word]; ok && lx.mode == modeCode && (dot || lx.isMember(j)) {
 		lx.edits = append(lx.edits, edit{start: i, end: j, text: next, kind: "property", words: []string{word}})
+	}
+	if !dot {
+		lx.member(word, i, j)
 	}
 	lx.mark('a', word)
 	return j
 }
 
-func (lx *lexer) isProperty(after int) bool {
-	if lx.prev == '.' && lx.word == "" {
-		return true
-	}
+// isMember tells a key in an object or type literal from any other name: it opens a member and a colon follows.
+func (lx *lexer) isMember(after int) bool {
 	if lx.word != "" || strings.IndexByte("{,;", lx.prev) < 0 || len(lx.open) == 0 || lx.open[len(lx.open)-1] != '{' {
 		return false
 	}
-	k := after
+	return lx.colonAfter(after) >= 0
+}
+
+func (lx *lexer) colonAfter(k int) int {
 	for k < len(lx.src) && (lx.src[k] == ' ' || lx.src[k] == '\t') {
 		k++
 	}
 	if k < len(lx.src) && lx.src[k] == '?' {
 		k++
 	}
-	return k < len(lx.src) && lx.src[k] == ':'
+	if k < len(lx.src) && lx.src[k] == ':' {
+		return k
+	}
+	return -1
 }
 
 func isIdentStart(c byte) bool {
