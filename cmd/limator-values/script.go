@@ -218,7 +218,7 @@ func (lx *lexer) ident(i int) int {
 		j++
 	}
 	word := string(lx.src[i:j])
-	dot := lx.prev == '.' && lx.word == ""
+	dot := lx.prev == '.' && lx.word == "" && !spread(lx.src, i)
 	if next, ok := lx.m[word]; ok && lx.mode == modeCode && (dot || lx.isMember(j)) {
 		lx.edits = append(lx.edits, edit{start: i, end: j, text: next, kind: "property", words: []string{word}})
 	}
@@ -227,6 +227,15 @@ func (lx *lexer) ident(i int) int {
 	}
 	lx.mark('a', word)
 	return j
+}
+
+// spread tells "...name" from a member access: the name is a variable, not a property.
+func spread(src []byte, i int) bool {
+	k := i - 1
+	for k >= 0 && (src[k] == ' ' || src[k] == '\t' || src[k] == '\n' || src[k] == '\r') {
+		k--
+	}
+	return k >= 2 && src[k] == '.' && src[k-1] == '.' && src[k-2] == '.'
 }
 
 // isMember tells a key in an object or type literal from any other name: it opens a member and a colon follows.

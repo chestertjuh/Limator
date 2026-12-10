@@ -108,3 +108,12 @@ func TestRepeatedComparisonsAndUnionMembersAreDropped(t *testing.T) {
 	checkText(t, string(out), []string{"if (l === 'high' || l === 'warn') x();", `type S = "low" | "info";`},
 		[]string{"a === 'x' || a === 'x'", "l === 'high' && l === 'high'"})
 }
+
+func TestASpreadNameIsAVariableNotAProperty(t *testing.T) {
+	src := "const a = { id, ...hoog };\nconst b = <X {...laag} />;\nconst c = x.hoog;\n"
+	out, _ := applyEdits([]byte(src), rewriteScript([]byte(src), testMap, modeCode))
+	want := "const a = { id, ...hoog };\nconst b = <X {...laag} />;\nconst c = x.high;\n"
+	if string(out) != want {
+		t.Errorf("got:\n%s", out)
+	}
+}
